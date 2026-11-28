@@ -980,6 +980,8 @@ impl Shared {
         let supervised = self.supervised_among(&live);
         let standing = self.standing.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let vpns = self.vpn.states();
+        // Два маленьких файла каталога данных — до замка состояния.
+        let updates = crate::update::state(&self.store);
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Счётчики движок ведёт по именам правил, а показывать надо цели.
         // Правила, которого в списке уже нет, в ответе нет: спрашивают о
@@ -1018,6 +1020,7 @@ impl Shared {
             vpns,
             build: vpnsplit_core::BUILD,
             divert_error: self.divert_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            updates: Some(updates),
         };
         drop(state);
         // DNS подключения — для лончера: он передаст его hook.dll. В
@@ -1912,6 +1915,18 @@ fn handle(mut connection: Connection, shared: Arc<Shared>, watch: &Watch, first:
                          собрана для разработки"
                             .to_owned(),
                     )
+                }
+            }
+            // Настройка одна на машину, а менять её может любой вошедший —
+            // поэтому в журнале и то, кто её поменял.
+            Request::SetAutoUpdate { on } => {
+                let who = connection
+                    .client()
+                    .and_then(|client| client.sid)
+                    .unwrap_or_else(|| "(не опознан)".to_owned());
+                match crate::update::set_auto(&shared.store, on, &who) {
+                    Ok(()) => Response::Ok,
+                    Err(e) => Response::Error(e),
                 }
             }
             // Логин и пароль дальше этой строки не идут.

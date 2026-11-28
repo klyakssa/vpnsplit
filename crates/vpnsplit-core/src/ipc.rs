@@ -58,6 +58,11 @@ pub enum Request {
     /// ставить ли, служба решает сама, как и по сроку, — поэтому просить
     /// может любой.
     CheckUpdate,
+    /// Искать ли обновления самой, раз в шесть часов: галочка «Обновлять
+    /// автоматически» в окне. Проверка по просьбе (`CheckUpdate`) работает
+    /// и при выключенной. Файл `no-update`, который кладёт администратор,
+    /// сильнее этой настройки: пока он есть, обновлений нет вовсе.
+    SetAutoUpdate { on: bool },
     /// Проверка kill-switch: закрыть приложению сеть на несколько секунд,
     /// не дожидаясь падения туннеля. Защита, которую нельзя проверить, —
     /// это обещание, а не защита.
@@ -144,6 +149,11 @@ impl Request {
             | Request::VpnAction { .. }
             | Request::SetVpnLogin { .. }
             | Request::CheckUpdate => false,
+            // Решение автора: выключить и включить обновления может любой,
+            // кто открыл окно. Запретить их всем — дело администратора, и
+            // для этого есть файл `no-update` в защищённом каталоге данных:
+            // его этот запрос не трогает и пересилить не может.
+            Request::SetAutoUpdate { .. } => false,
             Request::CheckKillswitch(_)
             | Request::ProbeDivert { .. }
             | Request::ProbeFlows { .. }
@@ -363,6 +373,36 @@ pub struct Status {
     /// нужен.
     #[serde(default)]
     pub divert_error: Option<String>,
+    /// Что с обновлениями. `None` — служба старее этого поля: настройки
+    /// обновлений она не знает, и окно её не предлагает.
+    #[serde(default)]
+    pub updates: Option<UpdateState>,
+}
+
+/// Обновления глазами службы — для окна «Настройки…».
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct UpdateState {
+    /// Выбор человека в окне: искать обновления самой. По умолчанию — да.
+    pub auto: bool,
+    /// Администратор выключил обновления файлом `no-update`: тогда их нет
+    /// ни сами, ни по просьбе, что бы ни стояло в `auto`.
+    #[serde(default)]
+    pub locked: bool,
+    /// Эта копия вообще обновляется: поставлена установщиком, сборка
+    /// выпускная и ключ выпусков вшит. Ложь — настройке нечем управлять.
+    #[serde(default)]
+    pub supported: bool,
+    /// Чем кончилась последняя проверка, одной строкой со временем.
+    /// `None` — с запуска службы проверок ещё не было.
+    #[serde(default)]
+    pub last: Option<String>,
+}
+
+impl UpdateState {
+    /// Ищет ли служба обновления сама — то, что на деле, а не что выбрано.
+    pub fn effective(&self) -> bool {
+        self.supported && !self.locked && self.auto
+    }
 }
 
 /// Сеть одного правила «приложение и все его потомки» глазами службы.
@@ -483,6 +523,7 @@ impl Default for Status {
             vpns: Vec::new(),
             build: 0,
             divert_error: None,
+            updates: None,
         }
     }
 }
@@ -601,6 +642,8 @@ mod tests {
                 login: None,
             },
             Request::ClearVpnConfig { name: Some("Работа".to_owned()) },
+            Request::CheckUpdate,
+            Request::SetAutoUpdate { on: false },
         ] {
             assert!(!open.privileged(), "{open:?}");
         }
@@ -711,6 +754,65 @@ mod tests {
         let event = Event::VpnChanged(Vec::new());
         let text = serde_json::to_string(&event).unwrap();
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+    }
+
+    #[test]
+    fn the_update_setting_survives_services_of_either_age() {
+        // Служба старее поля: настройки нет, а остальное читается.
+        let old = r#"{"tunnel":"Down","rules":0,"attached_processes":0,"divert_active":false,"build":7}"#;
+        let status: Status = serde_json::from_str(old).unwrap();
+        assert_eq!((status.build, status.updates), (7, None));
+        // Новая — туда и обратно.
+        let updates = UpdateState {
+            auto: false,
+            locked: true,
+            supported: true,
+            last: Some("28.11 19:49 — выпуска новее нет".to_owned()),
+        };
+        let status = Status { updates: Some(updates.clone()), ..Status::default() };
+        let text = serde_json::to_string(&status).unwrap();
+        assert!(!text.contains('\n'), "{text}");
+        assert_eq!(serde_json::from_str::<Status>(&text).unwrap(), status);
+        // Пришло только главное — остальное по умолчанию.
+        let bare: UpdateState = serde_json::from_str(r#"{"auto":true}"#).unwrap();
+        assert_eq!(bare, UpdateState { auto: true, locked: false, supported: false, last: None });
+
+        // Окно старее службы: лишнее поле в состоянии ему не помеха.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldStatus {
+            tunnel: TunnelState,
+            build: u64,
+        }
+        let old: OldStatus = serde_json::from_str(&text).unwrap();
+        assert_eq!(old.build, 0);
+    }
+
+    #[test]
+    fn a_service_older_than_the_request_says_so_in_words_the_window_knows() {
+        let request = Request::SetAutoUpdate { on: true };
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(text, r#"{"SetAutoUpdate":{"on":true}}"#);
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+        // Старая служба такого запроса не знает и отвечает ошибкой разбора;
+        // окно узнаёт её по «unknown variant» и пишет «служба старее окна».
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        enum OldRequest {
+            GetStatus,
+            CheckUpdate,
+        }
+        let refusal = serde_json::from_str::<OldRequest>(&text).unwrap_err().to_string();
+        assert!(refusal.contains("unknown variant"), "{refusal}");
+    }
+
+    #[test]
+    fn updates_run_by_themselves_only_when_nothing_forbids_them() {
+        let state = |auto, locked, supported| UpdateState { auto, locked, supported, last: None };
+        assert!(state(true, false, true).effective());
+        assert!(!state(false, false, true).effective(), "выключено в окне");
+        assert!(!state(true, true, true).effective(), "файл администратора сильнее галочки");
+        assert!(!state(true, false, false).effective(), "копия не обновляется вовсе");
     }
 
     #[test]

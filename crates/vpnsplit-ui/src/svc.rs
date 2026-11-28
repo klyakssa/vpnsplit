@@ -46,6 +46,15 @@ pub enum Reply {
     VpnConnecting(String),
     /// Служба сделала с подключением, что просили; внутри — что сказать.
     VpnDone(String),
+    /// Служба приняла настройку обновлений или просьбу проверить; внутри —
+    /// что сказать.
+    UpdateDone(String),
+    /// Ответ на вопрос о состоянии, заданный кнопкой «Настройки…»: номер
+    /// того нажатия и само состояние. Отдельно от `State`: меню открывается
+    /// только по ответу на своё нажатие, а не по первому пришедшему.
+    SettingsState(u64, Status),
+    /// Тот же вопрос, но служба не ответила: номер нажатия и почему.
+    SettingsFailed(u64, String),
     /// Установленные приложения из Store: название и семейство пакета.
     /// Спрашивает не службу, а оболочку Windows, но ждать её в потоке
     /// окна так же нельзя.
@@ -150,6 +159,16 @@ pub fn load_state(target: Target) {
     }, target);
 }
 
+/// То же, что `load_state`, но для меню «Настройки…»: `ask_no` — номер
+/// нажатия, ответ вернётся с ним.
+pub fn load_settings(target: Target, ask_no: u64) {
+    spawn(move || match ask(Request::GetStatus) {
+        Ok(Response::Status(status)) => Reply::SettingsState(ask_no, status),
+        Ok(other) => Reply::SettingsFailed(ask_no, format!("служба ответила неожиданно: {other:?}")),
+        Err(e) => Reply::SettingsFailed(ask_no, format!("служба не отвечает: {e}")),
+    }, target);
+}
+
 /// Сохранить список. Служба разошлёт `PolicyChanged`, в том числе нам, —
 /// список в окне обновится оттуда, а не из этого ответа.
 pub fn save_policy(target: Target, policy: Policy) {
@@ -251,6 +270,34 @@ pub fn clear_vpn(target: Target, name: String) {
     spawn(
         move || match ask(Request::ClearVpnConfig { name: Some(name) }) {
             Ok(Response::Ok) => Reply::VpnCleared,
+            Ok(Response::Error(e)) => Reply::Failed(outdated(e)),
+            Ok(other) => Reply::Failed(format!("служба ответила неожиданно: {other:?}")),
+            Err(e) => Reply::Failed(format!("служба не отвечает: {e}")),
+        },
+        target,
+    );
+}
+
+/// Галочка «Обновлять автоматически». Старая служба такого запроса не
+/// знает — `outdated` скажет об этом словами.
+pub fn set_auto_update(target: Target, on: bool, done: String) {
+    spawn(
+        move || match ask(Request::SetAutoUpdate { on }) {
+            Ok(Response::Ok) => Reply::UpdateDone(done),
+            Ok(Response::Error(e)) => Reply::Failed(outdated(e)),
+            Ok(other) => Reply::Failed(format!("служба ответила неожиданно: {other:?}")),
+            Err(e) => Reply::Failed(format!("служба не отвечает: {e}")),
+        },
+        target,
+    );
+}
+
+/// Проверить обновление сейчас. Служба отвечает сразу, а проверяет в своём
+/// потоке: чем кончилось, видно потом в «Настройках…».
+pub fn check_update(target: Target, done: String) {
+    spawn(
+        move || match ask(Request::CheckUpdate) {
+            Ok(Response::Ok) => Reply::UpdateDone(done),
             Ok(Response::Error(e)) => Reply::Failed(outdated(e)),
             Ok(other) => Reply::Failed(format!("служба ответила неожиданно: {other:?}")),
             Err(e) => Reply::Failed(format!("служба не отвечает: {e}")),

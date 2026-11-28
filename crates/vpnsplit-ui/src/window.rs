@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use vpnsplit_core::{
-    ovpn, AppRule, AppTarget, Event, Mechanism, Policy, Routing, TunnelState, VpnAction, VpnState,
+    ovpn, AppRule, AppTarget, Event, Mechanism, Policy, Routing, Status, TunnelState, UpdateState,
+    VpnAction, VpnState,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -35,8 +36,8 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    IsWindowVisible, MessageBoxW, PostQuitMessage, SendMessageW,
+    DestroyWindow, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, IsIconic, IsWindowVisible, MessageBoxW, PostQuitMessage, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW,
     RegisterWindowMessageW, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
     SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, BS_PUSHBUTTON, CREATESTRUCTW,
@@ -45,7 +46,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MF_POPUP, MF_SEPARATOR, MF_STRING,
     MINMAXINFO, SM_CXICON,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_NCCREATE, WM_NOTIFY, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WS_CHILD,
     WS_TABSTOP, WS_VISIBLE,
@@ -71,9 +72,24 @@ const IDC_STORE: u32 = 1006;
 const IDC_AUTOSTART: u32 = 1007;
 const IDC_VPN: u32 = 1008;
 const IDC_LANE: u32 = 1009;
+const IDC_SETTINGS: u32 = 1010;
 
 /// Ширина галочки «Запускать с Windows» при 96 точках на дюйм.
 const AUTOSTART_WIDTH: i32 = 168;
+/// Кнопка «Настройки…» в строке состояния, справа от галочки: ширина и
+/// высота при 96 точках на дюйм.
+const SETTINGS_WIDTH: i32 = 96;
+const SETTINGS_HEIGHT: i32 = 24;
+
+/// Строки меню «Настройки…» — тоже через `TPM_RETURNCMD`, в стороне от
+/// номеров меню «VPN…» и «Куда…».
+const ID_SET_AUTO_UPDATE: u32 = 4801;
+const ID_SET_CHECK_UPDATE: u32 = 4802;
+/// Подсказка, пока «Настройки…» ждут ответа службы.
+const SETTINGS_WAIT: &str = "спрашиваю службу о настройках…";
+/// Длиннее этого строка меню «Настройки…» не бывает: причина неудачной
+/// проверки — текст WinHTTP или системы, и он растянул бы меню шире экрана.
+const MENU_LINE_LIMIT: usize = 110;
 
 /// С этого номера идут строки меню «Из Store…». Меню показывается с
 /// `TPM_RETURNCMD`, так что номера никуда не рассылаются и пересечься с
@@ -176,6 +192,23 @@ pub struct App {
     vpn_button: HWND,
     /// Кнопка «Куда…»: через какое подключение вести выбранное приложение.
     lane_button: HWND,
+    /// Кнопка «Настройки…»: обновления.
+    settings: HWND,
+    /// Что служба сказала об обновлениях; `None` — служба старее этой
+    /// настройки или связи нет.
+    updates: Option<UpdateState>,
+    /// Номер сборки службы — для строки в «Настройках…».
+    service_build: u64,
+    /// Нажали «Настройки…»: меню откроется, когда придёт свежее состояние
+    /// службы. Галочку могли поменять из другого окна, а проверка по
+    /// просьбе кончается без всякого события — по старому состоянию меню
+    /// показывало бы прошлое. Внутри — номер нажатия: меню открывает только
+    /// ответ на него (`Reply::SettingsState`), а не первый пришедший ответ
+    /// на `GetStatus`. `None` — ждать нечего: ответ уже был, или после
+    /// нажатия человек занялся другим.
+    settings_wanted: Option<u64>,
+    /// Сколько раз нажимали «Настройки…» — отсюда номера в `settings_wanted`.
+    settings_asked: u64,
     /// Строка под состоянием туннеля: что со своим подключением. Видна,
     /// только когда конфиг задан.
     vpn_note: HWND,
@@ -410,6 +443,11 @@ impl App {
             autostart: std::ptr::null_mut(),
             vpn_button: std::ptr::null_mut(),
             lane_button: std::ptr::null_mut(),
+            settings: std::ptr::null_mut(),
+            updates: None,
+            service_build: 0,
+            settings_wanted: None,
+            settings_asked: 0,
             vpn_note: std::ptr::null_mut(),
             tray: Tray::new(std::ptr::null_mut()),
             win_icon: std::ptr::null_mut(),
@@ -451,7 +489,16 @@ impl App {
     fn run_later(&mut self, later: Later) {
         match later {
             Later::Event(event) => self.on_event(*event),
-            Later::Reply(reply) => self.on_reply(*reply),
+            Later::Reply(reply) => {
+                // Ответ отложен — значит, пока его ждали, человек открыл
+                // другое меню или вопрос. Меню «Настроек…» выскочило бы
+                // после него ни с того ни с сего: состояние берём, меню не
+                // открываем.
+                if matches!(*reply, Reply::SettingsState(..)) {
+                    self.drop_settings_wait();
+                }
+                self.on_reply(*reply)
+            }
             Later::Link(linked) => self.on_link(linked),
             Later::Exit => self.leaving = true,
         }
@@ -501,6 +548,7 @@ impl App {
         // помним: автозапуск выключают и в диспетчере задач, мимо нас.
         self.autostart = self.checkbox("Запускать с Windows", IDC_AUTOSTART);
         self.show_autostart(crate::autostart::enabled());
+        self.settings = self.button("Настройки…", IDC_SETTINGS);
 
         self.tray = Tray::new(self.hwnd);
         self.make_fonts();
@@ -594,6 +642,75 @@ impl App {
         }
     }
 
+    /// Меню кнопки «Настройки…»: галочка «Обновлять автоматически», почему
+    /// она такая и «Проверить обновление сейчас». Строится по состоянию,
+    /// которое служба только что прислала (`settings_wanted`).
+    fn settings_menu(&mut self) {
+        let view = settings_view(self.updates.as_ref(), self.service_build);
+        let chosen = unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            let item = |on: bool| if on { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let check = if view.auto { MF_CHECKED } else { 0 };
+            AppendMenuW(
+                menu,
+                item(view.can_toggle) | check,
+                ID_SET_AUTO_UPDATE as usize,
+                wide("Обновлять автоматически").as_ptr(),
+            );
+            // Пояснения — серыми строками без номера: выбрать их нельзя.
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&menu_text(&view.note)).as_ptr());
+            AppendMenuW(
+                menu,
+                item(view.can_check),
+                ID_SET_CHECK_UPDATE as usize,
+                wide("Проверить обновление сейчас").as_ptr(),
+            );
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&menu_text(&view.about)).as_ptr());
+            let mut rect: RECT = std::mem::zeroed();
+            GetWindowRect(self.settings, &mut rect);
+            // Кнопка у правого края окна — меню открывается под ней влево.
+            let chosen = TrackPopupMenu(
+                menu,
+                TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                rect.right,
+                rect.bottom,
+                0,
+                self.hwnd,
+                std::ptr::null(),
+            );
+            DestroyMenu(menu);
+            chosen as u32
+        };
+        let target = Target::new(self.hwnd);
+        match chosen {
+            ID_SET_AUTO_UPDATE => {
+                let on = !view.auto;
+                let done = if on {
+                    "автоматические обновления включены: служба сама смотрит выпуски раз в шесть часов"
+                } else {
+                    "автоматические обновления выключены; проверить и поставить — «Настройки…» → \
+                     «Проверить обновление сейчас»"
+                };
+                self.set_hint(if on { "включаю обновления…" } else { "выключаю обновления…" }, false);
+                svc::set_auto_update(target, on, done.to_owned());
+            }
+            ID_SET_CHECK_UPDATE => {
+                self.set_hint("прошу службу проверить обновление…", false);
+                svc::check_update(
+                    target,
+                    "служба проверяет GitHub; если есть сборка новее, она поставится сама, а окно \
+                     перезапустится. Чем кончилось — в «Настройках…»"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+    }
+
     /// Проводник перезапустился и потерял все значки. Обычной программе
     /// это неудобство, а запущенной вместе с Windows — беда: окна у неё
     /// нет, и без значка до неё не добраться.
@@ -619,6 +736,7 @@ impl App {
             self.vpn_button,
             self.run,
             self.autostart,
+            self.settings,
         ] {
             win::set_font(control, self.font);
         }
@@ -652,12 +770,18 @@ impl App {
         let width = w - 2 * m;
 
         let mut top = m;
-        // Строка состояния делит ширину с галочкой автозапуска: та стоит
-        // справа, а состоянию хватает оставшегося и в самом узком окне.
+        // Строка состояния делит ширину с галочкой автозапуска и кнопкой
+        // «Настройки…»: они стоят справа, а состоянию хватает оставшегося и
+        // в самом узком окне. Кнопка выше строки текста — текст и галочка
+        // стоят посередине её высоты.
         let check = scale(AUTOSTART_WIDTH, self.dpi);
-        place(self.status, m, top, width - check - gap, line);
-        place(self.autostart, w - m - check, top, check, line);
-        top += line + gap;
+        let settings_w = scale(SETTINGS_WIDTH, self.dpi);
+        let head = scale(SETTINGS_HEIGHT, self.dpi).max(line);
+        let lift = (head - line) / 2;
+        place(self.status, m, top + lift, width - settings_w - check - 2 * gap, line);
+        place(self.autostart, w - m - settings_w - gap - check, top + lift, check, line);
+        place(self.settings, w - m - settings_w, top, settings_w, head);
+        top += head + gap;
         if !self.vpn_text.is_empty() {
             // Причина неудачи бывает длинной — строка растёт под текст.
             let height = self.text_height(&self.vpn_text, width).max(line);
@@ -919,6 +1043,8 @@ impl App {
             EnableWindow(self.add, self.linked as i32);
             EnableWindow(self.store, self.linked as i32);
             EnableWindow(self.vpn_button, self.linked as i32);
+            // Настройки помнит служба: без неё показывать нечего.
+            EnableWindow(self.settings, self.linked as i32);
             // Подключение выбирают тому, что идёт в VPN; правилу «напрямую»
             // выбирать нечего.
             let led = chosen.is_some_and(|rule| rule.routing == Routing::Tunnel);
@@ -1105,12 +1231,25 @@ impl App {
     }
 
     fn on_command(&mut self, id: u32) {
+        // Нажали другое, пока «Настройки…» ждали службу: человек передумал,
+        // меню уже не нужно.
+        if id != IDC_SETTINGS {
+            self.drop_settings_wait();
+        }
         match id {
             IDC_ADD => self.add_app(),
             IDC_STORE => self.add_store_app(),
             IDC_VPN => self.vpn_menu(),
             IDC_LANE => self.lane_menu(),
             IDC_AUTOSTART => self.toggle_autostart(),
+            IDC_SETTINGS => {
+                // Меню откроется по ответу службы на это нажатие
+                // (`settings_wanted`).
+                self.settings_asked += 1;
+                self.settings_wanted = Some(self.settings_asked);
+                self.set_hint(SETTINGS_WAIT, false);
+                svc::load_settings(Target::new(self.hwnd), self.settings_asked);
+            }
             IDC_DEL => self.remove_app(),
             IDC_RUN => self.run_app(),
             IDC_SHORTCUT => self.make_shortcut(),
@@ -1895,6 +2034,8 @@ impl App {
             self.divert = false;
             self.vpns.clear();
             self.vpns_known = false;
+            self.updates = None;
+            self.settings_wanted = None;
             self.supervised.clear();
             // Что мы знали о процессах, устарело в тот же миг: без службы
             // некому сказать, что они закончились. Лучше пусто, чем ложь.
@@ -1911,35 +2052,34 @@ impl App {
                 self.policy = policy;
                 self.refresh_list();
             }
-            Reply::State(status) => {
-                // Служба новее окна — значит, обновление уже поставлено и
-                // файл окна подменён: пора стать новым и самому.
-                self.divert_error = status.divert_error.clone();
-                let done = RESTARTED_FOR.load(Ordering::Acquire);
-                match restart_plan(vpnsplit_core::BUILD, status.build, done) {
-                    Restart::Now => self.restart_updated(status.build),
-                    Restart::Remember(build) => RESTARTED_FOR.store(build, Ordering::Release),
-                    Restart::No => {}
+            Reply::State(status) => self.take_state(status),
+            Reply::SettingsState(asked, status) => {
+                self.take_state(status);
+                if self.settings_wanted != Some(asked) {
+                    return;
                 }
-                if self.divert != status.divert_active || self.supervised != status.supervised {
-                    self.divert = status.divert_active;
-                    self.supervised = status.supervised;
-                    // Строки правил пути B показывают именно это, поэтому
-                    // список тоже надо перерисовать.
-                    self.refresh_list();
+                self.drop_settings_wait();
+                // Последним: меню — модальный цикл, и всё выше должно уже
+                // быть разобрано. Окно перезапускается после обновления, его
+                // спрятали, свернули или человек ушёл в другую программу —
+                // меню незачем: у свёрнутого окна кнопка за краем экрана, а
+                // меню окна не на переднем плане щелчком мимо не закрыть.
+                let here = unsafe {
+                    IsWindowVisible(self.hwnd) != 0
+                        && IsIconic(self.hwnd) == 0
+                        && GetForegroundWindow() == self.hwnd
+                };
+                if !self.leaving && here {
+                    self.settings_menu();
                 }
-                if self.killswitch != status.killswitch {
-                    self.killswitch = status.killswitch;
+            }
+            Reply::SettingsFailed(asked, text) => {
+                // Меню не откроется только то, ради которого спрашивали;
+                // неудача другого запроса ожидание не трогает.
+                if self.settings_wanted == Some(asked) {
+                    self.settings_wanted = None;
                 }
-                let renamed = !self.vpns_known
-                    || self.vpns.len() != status.vpns.len()
-                    || self.vpns.iter().zip(&status.vpns).any(|(old, new)| old.name != new.name);
-                self.vpns = status.vpns;
-                self.vpns_known = true;
-                self.refresh_head();
-                if renamed {
-                    self.refresh_list();
-                }
+                self.set_hint(&text, true);
             }
             Reply::Titles(installed) => {
                 self.remember_titles(&installed);
@@ -1958,7 +2098,7 @@ impl App {
                 self.set_hint("подключение забыто и отключено", false);
                 svc::load_state(Target::new(self.hwnd));
             }
-            Reply::VpnDone(text) => {
+            Reply::VpnDone(text) | Reply::UpdateDone(text) => {
                 self.set_hint(&text, false);
                 svc::load_state(Target::new(self.hwnd));
             }
@@ -2003,6 +2143,48 @@ impl App {
                 self.set_hint(&format!("{name} запущен — его трафик идёт через туннель"), false)
             }
             Reply::Failed(text) => self.set_hint(&text, true),
+        }
+    }
+
+    /// Состояние службы пришло — по какому бы вопросу ни спрашивали.
+    fn take_state(&mut self, status: Status) {
+        // Служба новее окна — значит, обновление уже поставлено и файл
+        // окна подменён: пора стать новым и самому.
+        self.divert_error = status.divert_error.clone();
+        let done = RESTARTED_FOR.load(Ordering::Acquire);
+        match restart_plan(vpnsplit_core::BUILD, status.build, done) {
+            Restart::Now => self.restart_updated(status.build),
+            Restart::Remember(build) => RESTARTED_FOR.store(build, Ordering::Release),
+            Restart::No => {}
+        }
+        if self.divert != status.divert_active || self.supervised != status.supervised {
+            self.divert = status.divert_active;
+            self.supervised = status.supervised;
+            // Строки правил пути B показывают именно это, поэтому список
+            // тоже надо перерисовать.
+            self.refresh_list();
+        }
+        if self.killswitch != status.killswitch {
+            self.killswitch = status.killswitch;
+        }
+        let renamed = !self.vpns_known
+            || self.vpns.len() != status.vpns.len()
+            || self.vpns.iter().zip(&status.vpns).any(|(old, new)| old.name != new.name);
+        self.vpns = status.vpns;
+        self.vpns_known = true;
+        self.updates = status.updates;
+        self.service_build = status.build;
+        self.refresh_head();
+        if renamed {
+            self.refresh_list();
+        }
+    }
+
+    /// Меню «Настроек…» больше не ждём. Подсказку «спрашиваю службу…»
+    /// убираем, если её ничем не сменили: ждать уже нечего.
+    fn drop_settings_wait(&mut self) {
+        if self.settings_wanted.take().is_some() && self.hint_text == SETTINGS_WAIT {
+            self.set_hint("", false);
         }
     }
 
@@ -2268,6 +2450,61 @@ fn vpn_title(vpn: &VpnState, default: bool) -> String {
     };
     let default = if default { ", по умолчанию" } else { "" };
     format!("{}  —  {state}{default}", menu_text(&vpn.name))
+}
+
+/// Что показать в меню «Настройки…».
+#[derive(Debug, PartialEq, Eq)]
+struct SettingsView {
+    /// Стоит ли галочка «Обновлять автоматически» — то, что на деле, а не
+    /// что выбрано: при файле администратора она снята.
+    auto: bool,
+    can_toggle: bool,
+    /// Серая строка под галочкой: почему она такая.
+    note: String,
+    can_check: bool,
+    /// Серая строка внизу: сборка и последняя проверка.
+    about: String,
+}
+
+/// `updates` — что сказала служба (`None` — она старее этой настройки),
+/// `build` — номер её сборки.
+fn settings_view(updates: Option<&UpdateState>, build: u64) -> SettingsView {
+    let mut about = if build == 0 {
+        "Сборка службы без номера (для разработки)".to_owned()
+    } else {
+        format!("Сборка службы {build}")
+    };
+    if let Some(last) = updates.and_then(|updates| updates.last.as_deref()) {
+        about.push_str(&format!("; последняя проверка {last}"));
+    }
+    let about = clipped(&about, MENU_LINE_LIMIT);
+    let Some(updates) = updates else {
+        return SettingsView {
+            auto: false,
+            can_toggle: false,
+            note: "Служба старее окна и этой настройки не знает — обнови программу установщиком"
+                .to_owned(),
+            can_check: false,
+            about,
+        };
+    };
+    let note = if !updates.supported {
+        "Эта копия обновлений не ищет: она не установлена установщиком или собрана для разработки"
+    } else if updates.locked {
+        "Выключено администратором: файл no-update в C:\\ProgramData\\vpnsplit"
+    } else if updates.auto {
+        "Раз в шесть часов служба смотрит выпуски на GitHub и ставит новые сама"
+    } else {
+        "Сами обновления не ищутся; «Проверить обновление сейчас» проверит и поставит"
+    };
+    let open = updates.supported && !updates.locked;
+    SettingsView {
+        auto: updates.effective(),
+        can_toggle: open,
+        note: note.to_owned(),
+        can_check: open,
+        about,
+    }
 }
 
 /// Сколько знаков подсказки показываем: около четырёх строк в самом узком
@@ -2637,10 +2874,59 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        divert_state, restart_plan, short, store_choices, under, Restart, RESTARTED_FOR_UNKNOWN,
+        divert_state, restart_plan, settings_view, short, store_choices, under, Restart,
+        RESTARTED_FOR_UNKNOWN,
     };
     use std::path::Path;
-    use vpnsplit_core::AppTarget;
+    use vpnsplit_core::{AppTarget, UpdateState};
+
+    fn updates(auto: bool, locked: bool, supported: bool) -> UpdateState {
+        UpdateState { auto, locked, supported, last: None }
+    }
+
+    #[test]
+    fn the_update_switch_is_free_unless_the_administrator_or_the_copy_forbids_it() {
+        let on = settings_view(Some(&updates(true, false, true)), 42);
+        assert!(on.auto && on.can_toggle && on.can_check, "{on:?}");
+        assert_eq!(on.about, "Сборка службы 42");
+        // Выключено в окне: галочку можно вернуть, проверить — можно.
+        let off = settings_view(Some(&updates(false, false, true)), 42);
+        assert!(!off.auto && off.can_toggle && off.can_check, "{off:?}");
+        // Файл администратора: галочка снята и серая, проверять нельзя, и
+        // сказано почему.
+        let locked = settings_view(Some(&updates(true, true, true)), 42);
+        assert!(!locked.auto && !locked.can_toggle && !locked.can_check, "{locked:?}");
+        assert!(locked.note.contains("администратором") && locked.note.contains("no-update"));
+        // Копия, которая не обновляется вовсе.
+        let dev = settings_view(Some(&updates(true, false, false)), 0);
+        assert!(!dev.can_toggle && !dev.can_check, "{dev:?}");
+        assert!(dev.about.contains("без номера"), "{dev:?}");
+    }
+
+    #[test]
+    fn a_service_older_than_the_setting_gets_no_switch() {
+        let old = settings_view(None, 7);
+        assert!(!old.auto && !old.can_toggle && !old.can_check, "{old:?}");
+        assert!(old.note.contains("старее"), "{old:?}");
+    }
+
+    #[test]
+    fn the_last_check_is_shown_with_the_build() {
+        let mut state = updates(true, false, true);
+        state.last = Some("28.11 19:49 — выпуска новее нашей сборки нет".to_owned());
+        let view = settings_view(Some(&state), 202_611_281_949);
+        assert_eq!(
+            view.about,
+            "Сборка службы 202611281949; последняя проверка 28.11 19:49 — выпуска новее нашей сборки нет"
+        );
+        // Причина неудачи — текст системы, он бывает очень длинным; строка
+        // меню от него не растёт.
+        state.last = Some(format!("28.11 19:49 — не вышло: {}", "ошибка WinHTTP ".repeat(40)));
+        let view = settings_view(Some(&state), 42);
+        assert_eq!(view.about.chars().count(), super::MENU_LINE_LIMIT, "{view:?}");
+        assert!(view.about.starts_with("Сборка службы 42; последняя проверка 28.11"));
+        assert!(view.about.ends_with('…'), "{view:?}");
+    }
 
     #[test]
     fn a_newer_service_restarts_the_window() {

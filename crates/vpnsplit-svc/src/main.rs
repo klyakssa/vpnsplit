@@ -50,6 +50,22 @@ fn main() -> ExitCode {
                 Err(e) => Err(e),
             }
         }
+        // Галочка «Обновлять автоматически» из окна — её тоже помнит служба.
+        // Что вышло на деле, говорит та же строка, что и `update`: служба
+        // настройку приняла, но файл no-update или копия без установщика
+        // сильнее её.
+        "update" if matches!(args.get(1).map(String::as_str), Some("on" | "off")) => {
+            let on = args.get(1).map(String::as_str) == Some("on");
+            match ask(&Request::SetAutoUpdate { on }) {
+                Ok(Response::Ok) => {
+                    println!("{}", update::describe(&update::data_dir()));
+                    Ok(())
+                }
+                Ok(Response::Error(e)) => Err(e),
+                Ok(other) => Err(format!("неожиданный ответ: {other:?}")),
+                Err(e) => Err(e),
+            }
+        }
         "update" => update::command(args.get(1), args.get(2), args.get(3)),
         "killswitch" => check_killswitch(args.get(1)),
         "notunnel" => check_no_tunnel(args.get(1)),
@@ -115,6 +131,8 @@ fn print_help() {
     println!("                   его и подходит ли пароль ключа (сервер при этом не тревожится)");
     println!("  vpn              что со своими подключениями сейчас");
     println!("  update           что с обновлениями; update now — проверить и поставить сейчас;");
+    println!("                   update off / update on — искать ли их самой (то же, что галочка");
+    println!("                   в окне; файл no-update администратора сильнее обеих);");
     println!("                   update look — что сейчас лежит на GitHub;");
     println!("                   update verify ОПИСАНИЕ ПОДПИСЬ — проверить подпись выпуска");
     println!("  killswitch ПУТЬ  проверка: закрыть приложению сеть на 12 секунд");

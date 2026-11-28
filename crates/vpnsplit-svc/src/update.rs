@@ -20,7 +20,13 @@
 //!
 //! Обновляется только установленная копия и только выпускная сборка: у
 //! сборки из папки разработчика номера нет, и она ничего не ищет.
-//! Отказаться можно, положив файл `no-update` в `%ProgramData%\vpnsplit`.
+//!
+//! Выключателей два. Галочка «Обновлять автоматически» в окне — выбор
+//! любого, кто открыл окно (решение автора от 28.11.2026): служба помнит его
+//! в файле `update-auto` каталога данных, и при выключенной сама не ищет, но
+//! по просьбе (`update now`, «Проверить сейчас») проверяет и ставит. Файл
+//! `no-update` в `%ProgramData%\vpnsplit` — решение администратора: пока он
+//! есть, обновлений нет ни сами, ни по просьбе, что бы ни стояло в окне.
 //!
 //! Сам установщик останавливает службу, меняет файлы и запускает её снова;
 //! если новая не поднимется, он возвращает прежнюю.
@@ -31,7 +37,8 @@ use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use vpnsplit_core::BUILD;
+use vpnsplit_core::{UpdateState, BUILD};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
@@ -56,7 +63,12 @@ const SIGNATURE: &str = "vpnsplit-setup.manifest.sig";
 const MANIFEST_HEAD: &str = "vpnsplit-update 1";
 
 /// Файл-отказ в каталоге данных: пока он есть, обновления не ищутся.
+/// Положить его может только администратор — каталог защищён.
 const OPT_OUT: &str = "no-update";
+
+/// Выбор человека в окне: `on` или `off`. Нет файла — как по умолчанию,
+/// то есть искать. Пишет его служба по запросу `SetAutoUpdate`.
+const AUTO: &str = "update-auto";
 
 /// Отметка в каталоге данных: номер сборки, установщик которой служба
 /// запустила. Если служба потом всё ещё старее этой сборки, установка не
@@ -330,8 +342,9 @@ fn nap(patience: Duration) -> bool {
     std::mem::take(&mut *asked)
 }
 
-/// Каталог данных службы. Консоли он нужен только чтобы увидеть файл-отказ.
-fn data_dir() -> PathBuf {
+/// Каталог данных службы. Консоли он нужен только чтобы увидеть файл-отказ
+/// и галочку из окна.
+pub fn data_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("ProgramData").unwrap_or_default()).join("vpnsplit")
 }
 
@@ -340,16 +353,92 @@ pub fn describe(data: &Path) -> String {
     if BUILD == 0 {
         return "сборка без номера (для разработки) — обновления не ищутся".to_owned();
     }
+    let auto = auto_wanted(std::fs::read_to_string(data.join(AUTO)).ok().as_deref());
     let state = if MODULUS.is_empty() {
         "ключ выпусков в программу не вшит — обновления не ищутся"
     } else if installed().is_none() {
         "копия не установлена установщиком — обновления не ищутся"
     } else if data.join(OPT_OUT).is_file() {
-        "обновления выключены файлом no-update"
+        "обновления выключены администратором: файл no-update"
+    } else if !auto {
+        "сами обновления не ищутся (выключено в окне); по просьбе — update now"
     } else {
         "обновления ищутся сами, раз в шесть часов"
     };
     format!("сборка {BUILD}; {state}")
+}
+
+/// Включены ли обновления в окне, по тексту файла `update-auto`. Выключает
+/// только ясное `off`: нет файла или в нём непонятное — как по умолчанию.
+fn auto_wanted(text: Option<&str>) -> bool {
+    text.map(str::trim) != Some("off")
+}
+
+/// Что делать в очередной раз, когда подошёл срок или пришла просьба.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Turn {
+    Check,
+    /// Файл администратора: не ищем ни сами, ни по просьбе.
+    Locked,
+    /// Выключено в окне, а просьбы не было.
+    Off,
+}
+
+/// `locked` — лежит файл `no-update`; `auto` — галочка в окне; `asked` —
+/// проверку попросил человек.
+fn turn(locked: bool, auto: bool, asked: bool) -> Turn {
+    match (locked, auto || asked) {
+        (true, _) => Turn::Locked,
+        (false, true) => Turn::Check,
+        (false, false) => Turn::Off,
+    }
+}
+
+/// Чем кончилась последняя проверка — для окна.
+static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn remember(outcome: &str) {
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    let line = format!("{:02}.{:02} {:02}:{:02} — {outcome}", t.wDay, t.wMonth, t.wHour, t.wMinute);
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+}
+
+/// Обновления глазами службы — то, что окно показывает в «Настройках…».
+///
+/// Зовётся на каждый `GetStatus`, а их окно шлёт на каждое событие:
+/// файл настройки читается молча, без строки в журнал на каждую ошибку
+/// чтения, — о ней раз в шесть часов скажет круг обновлений.
+pub fn state(store: &Store) -> UpdateState {
+    UpdateState {
+        auto: auto_wanted(std::fs::read_to_string(store.dir().join(AUTO)).ok().as_deref()),
+        locked: store.dir().join(OPT_OUT).is_file(),
+        supported: ACTIVE.load(std::sync::atomic::Ordering::Acquire),
+        last: LAST.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+    }
+}
+
+/// Запомнить выбор из окна. `who` — кто выбрал, для журнала: настройка
+/// одна на машину, а выбрать её может любой вошедший.
+pub fn set_auto(store: &Store, on: bool, who: &str) -> Result<(), String> {
+    store
+        .save_text(AUTO, if on { "on\n" } else { "off\n" })
+        .map_err(|e| format!("настройка обновлений не записалась: {e}"))?;
+    let what = if on {
+        "включил: служба снова ищет их сама, раз в шесть часов"
+    } else {
+        "выключил: сама служба их больше не ищет, по просьбе — проверяет и ставит"
+    };
+    let lock = if store.dir().join(OPT_OUT).is_file() {
+        " (пока лежит файл no-update, обновлений нет всё равно)"
+    } else {
+        ""
+    };
+    store.log(&format!("обновления: автоматические {what}{lock}; выбрал {who}"));
+    Ok(())
 }
 
 /// Сборка, которую служба уже пыталась поставить, — если та не встала.
@@ -392,12 +481,22 @@ pub fn start(store: Store) {
             if asked {
                 store.log("обновления: проверка по просьбе");
             }
-            if store.dir().join(OPT_OUT).is_file() {
-                if asked {
-                    store.log("обновления: выключены файлом no-update — не ищу");
+            // Оба выключателя — заново на каждом круге: файл и галочку
+            // меняют, пока служба работает.
+            let locked = store.dir().join(OPT_OUT).is_file();
+            let auto = auto_wanted(store.load_text(AUTO).as_deref());
+            match turn(locked, auto, asked) {
+                Turn::Locked => {
+                    if asked {
+                        store.log("обновления: выключены файлом no-update — не ищу");
+                        remember("не проверено: обновления выключены администратором (файл no-update)");
+                    }
                 }
-            } else {
-                match check(&store, &dir, asked) {
+                // Выключили в окне — об этом в журнале строка уже есть.
+                Turn::Off => {}
+                // Удачный исход для окна запоминает сама проверка: только
+                // она знает, какой он.
+                Turn::Check => match check(&store, &dir, asked) {
                     Ok(found) => {
                         last_trouble.clear();
                         if asked && !found {
@@ -405,12 +504,13 @@ pub fn start(store: Store) {
                         }
                     }
                     Err(reason) => {
+                        remember(&format!("не вышло: {reason}"));
                         if asked || reason != last_trouble {
                             store.log(&format!("обновления: {reason}"));
                             last_trouble = reason;
                         }
                     }
-                }
+                },
             }
             asked = nap(PERIOD);
         }
@@ -437,12 +537,17 @@ fn check(store: &Store, dir: &Path, asked: bool) -> Result<bool, String> {
     }
     let release = Manifest::parse(&manifest)?;
     if !newer(release.build) {
+        remember("выпуска новее нашей сборки нет");
         return Ok(false);
     }
     if failed_build(store) == Some(release.build) {
         if !asked {
             // Сказано один раз при старте службы; каждые шесть часов
             // повторять незачем.
+            remember(&format!(
+                "есть сборка {}, но однажды она уже не встала — сама не ставится, только по просьбе",
+                release.build
+            ));
             return Ok(false);
         }
         store.log(&format!(
@@ -489,6 +594,7 @@ fn check(store: &Store, dir: &Path, asked: bool) -> Result<bool, String> {
             let _ = store.remove(TRIED);
             format!("установщик не запустился: {e}")
         })?;
+    remember(&format!("сборка {} проверена и ставится", release.build));
     Ok(true)
 }
 
@@ -535,7 +641,10 @@ pub fn command(first: Option<&String>, second: Option<&String>, third: Option<&S
             );
             Ok(())
         }
-        _ => Err("update | update now | update look | update verify ОПИСАНИЕ ПОДПИСЬ".to_owned()),
+        _ => Err(
+            "update | update now | update on | update off | update look | update verify ОПИСАНИЕ ПОДПИСЬ"
+                .to_owned(),
+        ),
     }
 }
 
@@ -582,6 +691,51 @@ mod tests {
         store.save_text(TRIED, "не число").unwrap();
         assert_eq!(failed_build(&store), None);
         assert!(!dir.join(TRIED).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_administrator_file_outweighs_everything_and_a_request_outweighs_the_window() {
+        // Как было до галочки: по умолчанию ищем, файл администратора
+        // запрещает и сроки, и просьбы.
+        assert_eq!(turn(false, true, false), Turn::Check);
+        assert_eq!(turn(false, true, true), Turn::Check);
+        assert_eq!(turn(true, true, false), Turn::Locked);
+        assert_eq!(turn(true, true, true), Turn::Locked);
+        // Выключено в окне: сама не ищет, по просьбе — проверяет.
+        assert_eq!(turn(false, false, false), Turn::Off);
+        assert_eq!(turn(false, false, true), Turn::Check);
+        assert_eq!(turn(true, false, true), Turn::Locked);
+    }
+
+    #[test]
+    fn only_a_plain_off_turns_updates_off() {
+        assert!(auto_wanted(None), "нет файла — по умолчанию");
+        assert!(auto_wanted(Some("on\n")));
+        assert!(!auto_wanted(Some("off\n")));
+        assert!(!auto_wanted(Some("  off\r\n")));
+        assert!(auto_wanted(Some("непонятно")));
+        assert!(auto_wanted(Some("")));
+    }
+
+    #[test]
+    fn the_choice_from_the_window_is_kept_in_the_data_folder() {
+        let dir = std::env::temp_dir().join(format!("vpnsplit-update-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::scratch(dir.clone());
+        let fresh = state(&store);
+        assert!(fresh.auto && !fresh.locked, "{fresh:?}");
+        set_auto(&store, false, "тест").unwrap();
+        assert!(!state(&store).auto);
+        assert_eq!(std::fs::read_to_string(dir.join(AUTO)).unwrap(), "off\n");
+        // Файл администратора — отдельно от выбора: тот помнится как был.
+        std::fs::write(dir.join(OPT_OUT), "").unwrap();
+        let locked = state(&store);
+        assert!(locked.locked && !locked.auto && !locked.effective(), "{locked:?}");
+        set_auto(&store, true, "тест").unwrap();
+        let locked = state(&store);
+        assert!(locked.locked && locked.auto && !locked.effective(), "{locked:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
