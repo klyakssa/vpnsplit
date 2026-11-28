@@ -814,8 +814,12 @@ pub struct Engine {
     learner: Option<Learner>,
     /// Что уже сообщено: правило и путь к образу со сложенным регистром.
     /// Процессов у браузера десятки, образ у них один — без этой памяти
-    /// слушатель получал бы одно и то же на каждый.
-    learned: Mutex<std::collections::HashSet<(String, String)>>,
+    /// слушатель получал бы одно и то же на каждый. Память — на один день
+    /// (`store::today`, первое число): назавтра пара сообщается снова, и
+    /// слушатель отмечает, что программа под правилом всё ещё бывает. Иначе
+    /// у службы, работающей без перезапуска дольше срока давности
+    /// (`store::FORGET_AFTER_DAYS`), живая программа забывалась бы.
+    learned: Mutex<(u32, std::collections::HashSet<(String, String)>)>,
     /// Что делает в сети каждый живой процесс системы: сколько соединений
     /// открыл и сколько из них мы увели. Ведётся по всем процессам, а не
     /// только по своим: в момент соединения ещё неизвестно, наш ли это
@@ -968,7 +972,7 @@ impl Engine {
             listener,
             announced: Mutex::new(Vec::new()),
             learner,
-            learned: Mutex::new(std::collections::HashSet::new()),
+            learned: Mutex::new((crate::store::today(), std::collections::HashSet::new())),
             seen: Mutex::new(std::collections::HashMap::new()),
             finished: Mutex::new(std::collections::BTreeMap::new()),
             passed_recent: Mutex::new(std::collections::VecDeque::with_capacity(PASSED_MEMORY)),
@@ -1002,7 +1006,7 @@ impl Engine {
         // поставленное обратно, оставалось без запретов на время простоя
         // службы — найдено 22.11.2026 на `winget`. Повторы слушателю не
         // страшны: он сам знает, что у него уже записано.
-        self.learned.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.learned.lock().unwrap_or_else(|e| e.into_inner()).1.clear();
         let (members, dropped) = self.reseed();
         self.store
             .log(&format!("путь B: цель теперь — {name}; подходящих процессов {members}"));
@@ -1159,11 +1163,19 @@ impl Engine {
         let Some(learner) = &self.learner else { return };
         let Some(image) = image.or_else(|| proc::image_path(pid)) else { return };
         let pair = (rule.to_owned(), image.to_string_lossy().to_lowercase());
-        if !self.learned.lock().unwrap_or_else(|e| e.into_inner()).insert(pair) {
-            return;
+        let today = crate::store::today();
+        {
+            let mut learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+            if learned.0 != today {
+                *learned = (today, std::collections::HashSet::new());
+            }
+            if !learned.1.insert(pair) {
+                return;
+            }
         }
         // Снимок системы на каждую новую пару «правило, образ» — не на
-        // каждый процесс: таких пар у приложения единицы.
+        // каждый процесс: таких пар у приложения единицы, и повторяются
+        // они раз в сутки.
         let alone = self.runs_alone(&image);
         learner(rule, &image, alone);
     }
@@ -1197,6 +1209,28 @@ impl Engine {
                 // свой, просто событие о нём ещё в пути.
                 && self.rule_for(pid).is_none()
         })
+    }
+
+    /// Забыть, о каких парах «правило, образ» уже сообщено. Зовёт служба,
+    /// когда сама забыла выученные программы (файла не стало, давно не
+    /// видели): иначе вернувшийся файл — обновление «удалить и положить
+    /// заново», снова вставленный диск — до конца суток или правки списка
+    /// не получил бы запрета на время простоя: движок молчал бы о паре,
+    /// которую считает сообщённой.
+    pub fn forget_reported(&self) {
+        self.learned.lock().unwrap_or_else(|e| e.into_inner()).1.clear();
+    }
+
+    /// Образы всех, кто под присмотром прямо сейчас, с их правилами. Нужно
+    /// службе, чтобы программа, работающая под правилом без перезапуска,
+    /// не забылась по сроку давности. Путь к образу спрашивается у
+    /// процесса уже без замка родословной: это системный вызов на каждого.
+    pub fn member_images(&self) -> Vec<(String, std::path::PathBuf)> {
+        let members: Vec<(u32, String)> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.family.members().map(|(pid, rule)| (pid, rule.to_owned())).collect()
+        };
+        members.into_iter().filter_map(|(pid, rule)| proc::image_path(pid).map(|image| (rule, image))).collect()
     }
 
     /// То же для всех, кто под присмотром сейчас: после засева по снимку и

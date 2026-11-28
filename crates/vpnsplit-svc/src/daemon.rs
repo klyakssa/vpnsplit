@@ -88,6 +88,17 @@ pub struct Shared {
     /// простоя: правило называет одну программу, а ведёт и её потомков; у
     /// правила на значок-запускатель настоящая программа вообще другая.
     learned: Mutex<crate::store::Learned>,
+    /// День последней записи виденных программ (`learned.json` и дни к нему
+    /// в `learned-seen.json`, см. `store::today`). Что
+    /// уже известная программа снова замечена под правилом, пишется на диск
+    /// не чаще раза в сутки: день нужен сроку давности, а писать файл на
+    /// каждый запуск процесса незачем.
+    learned_written: std::sync::atomic::AtomicU32,
+    /// В памяти есть дни «видели под правилом», ещё не записанные на диск.
+    /// Меняется под замком `learned`. Их дописывает остановка службы: машину
+    /// выключают каждый вечер, и без этого на диск попадал бы только первый
+    /// за день.
+    learned_dirty: std::sync::atomic::AtomicBool,
     /// Программы, которые видели и под правилом, и запущенными сами по
     /// себе (`git`, `wsl`, запущенные приложением из списка). Им сеть на
     /// время простоя не закрывается: запрет стоит на образ и оставил бы
@@ -101,6 +112,9 @@ pub struct Shared {
     /// Каталог Windows: программы из него под запреты на время простоя не
     /// берутся (см. `store::worth_remembering`).
     system_root: std::path::PathBuf,
+    /// Временные каталоги: программы из них тоже не берутся (см.
+    /// `store::temp_roots`).
+    temp_roots: Vec<std::path::PathBuf>,
     /// Запись родословной на диск идёт из двух мест — из потока, который
     /// пишет её при каждой перемене, и при штатной остановке. Писать разом
     /// им нельзя: файл один, временный файл тоже.
@@ -293,6 +307,13 @@ impl Drop for Daemon {
                 .log(&format!("путь B: выключен вместе со службой. {}", crate::redirect::describe(&stats)));
         }
         *self.shared.engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Движок остановлен — новых дней «видели под правилом» не будет.
+        // Не записанные после первого за сутки (`learn`) — дописать: иначе
+        // у машины, которую выключают каждый вечер, программа, замеченная
+        // не первой за день, через месяц забывалась бы, хотя работает.
+        if self.shared.learned_dirty.load(std::sync::atomic::Ordering::Acquire) {
+            self.shared.persist_learned();
+        }
     }
 }
 
@@ -309,6 +330,26 @@ fn log_panics(shared: Arc<Shared>) {
         shared.store.log(&format!("ПАНИКА в {place}: {info}"));
         previous(info);
     }));
+}
+
+/// Строка журнала о забытых выученных программах — одна на всю чистку, а
+/// не по строке на образ: их бывают сотни.
+fn forgotten_learned(missing: usize, stale: usize) -> String {
+    let mut reasons = Vec::new();
+    if missing > 0 {
+        reasons.push(format!("{missing} — их больше нет на диске"));
+    }
+    if stale > 0 {
+        reasons.push(format!(
+            "{stale} — под правилами не замечены {} дней",
+            crate::store::FORGET_AFTER_DAYS
+        ));
+    }
+    format!(
+        "программ под правилами забыто: {}. На время простоя службы им сеть больше не закрывается; \
+         живая программа выучится снова при первом запуске под правилом",
+        reasons.join("; ")
+    )
 }
 
 pub fn start(store: Store) -> Result<Daemon, String> {
@@ -348,7 +389,24 @@ pub fn start(store: Store) -> Result<Daemon, String> {
         }
     };
 
-    let learned = store.load_learned();
+    // Выученные программы, которых больше нет на диске или под правилом
+    // давно не видели, — забыть сразу: запрет на несуществующий файл WFP не
+    // ставит, а каждый пересмотр запретов спотыкался бы о них заново, под
+    // замком движка фильтрации. Без этой чистки список рос без предела:
+    // пересобранные и обновлённые программы с хешем или версией в пути
+    // оставляли старые пути навсегда.
+    let learned = {
+        let mut learned = store.load_learned();
+        let stale = crate::store::forget_stale(&mut learned, crate::store::today());
+        let missing = crate::store::prune_missing(&mut learned, |path| path.exists());
+        if stale + missing > 0 {
+            if let Err(e) = store.save_learned(&learned) {
+                store.log(&format!("не удалось записать виденные программы: {e}"));
+            }
+            store.log(&forgotten_learned(missing, stale));
+        }
+        learned
+    };
     // Программ, которых на диске больше нет, в списке «сами по себе»
     // держать незачем: удалённая программа никому не мешает, а строка о
     // ней в `status` только путает. Другой чистки у этого списка нет.
@@ -368,6 +426,9 @@ pub fn start(store: Store) -> Result<Daemon, String> {
         alone
     };
     let vpn = crate::vpn::Vpns::open(store.clone());
+    let system_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
     let shared = Arc::new(Shared {
         vpn,
         vpn_seen: Mutex::new(Vec::new()),
@@ -385,12 +446,14 @@ pub fn start(store: Store) -> Result<Daemon, String> {
         learned_disk: Mutex::new(()),
         alone_disk: Mutex::new(()),
         learned: Mutex::new(learned),
+        // Ещё не писали: первая же замеченная сегодня программа запишется.
+        learned_written: std::sync::atomic::AtomicU32::new(0),
+        learned_dirty: std::sync::atomic::AtomicBool::new(false),
         alone: Mutex::new(alone),
         standing: Mutex::new(Vec::new()),
         standing_serial: Mutex::new(()),
-        system_root: std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows")),
+        temp_roots: crate::store::temp_roots(&system_root),
+        system_root,
         family_serial: Mutex::new(()),
         leaving: std::sync::atomic::AtomicBool::new(false),
     });
@@ -612,7 +675,9 @@ impl Shared {
 
     /// Кому закрывать сеть на время простоя службы: цели правил «в VPN» и
     /// программы, виденные под правилами пути B. Заодно забывает
-    /// программы тех правил, которых в списке больше нет.
+    /// программы тех правил, которых в списке больше нет, тех, чьего файла
+    /// больше нет, и тех, кого под правилом давно не видели, — чтобы такие
+    /// записи не доживали до следующего старта службы.
     fn standing_apps(&self) -> Vec<std::path::PathBuf> {
         let (mut apps, rules) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -632,14 +697,50 @@ impl Shared {
                 state.policy.divert_targets().iter().map(|target| target.key()).collect();
             (apps, rules)
         };
-        let forgot = {
+        // Кто работает под правилами прямо сейчас — у тех день обновится до
+        // чистки по сроку: программа, запущенная месяц назад и с тех пор
+        // не перезапускавшаяся, движком больше не сообщается, но она здесь.
+        // Движок спрашивается без замка `learned`.
+        let alive = self.policy_engine().map(|engine| engine.member_images()).unwrap_or_default();
+        let (unruled, known) = {
             let mut learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
             let before = learned.len();
             learned.retain(|rule, _| rules.contains(rule));
-            apps.extend(learned.values().flat_map(|images| images.values().cloned()));
-            learned.len() != before
+            let known: Vec<std::path::PathBuf> =
+                learned.values().flat_map(|images| images.values().map(|image| image.path.clone())).collect();
+            (learned.len() != before, known)
         };
-        if forgot {
+        // Файлы проверяются без замка `learned`: его на каждый запуск
+        // процесса в системе спрашивает поток ETW. Несколько сотен
+        // `exists` — миллисекунды, но держать его столько незачем.
+        let missing: std::collections::HashSet<std::path::PathBuf> =
+            known.into_iter().filter(|path| !path.exists()).collect();
+        let today = crate::store::today();
+        let (touched, stale, gone) = {
+            let mut learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+            let touched = crate::store::mark_seen(&mut learned, &alive, today);
+            if touched {
+                self.learned_dirty.store(true, std::sync::atomic::Ordering::Release);
+            }
+            let stale = crate::store::forget_stale(&mut learned, today);
+            // Выученное между двумя замками в `missing` не попало и остаётся.
+            let gone = crate::store::prune_missing(&mut learned, |path| !missing.contains(path));
+            apps.extend(learned.values().flat_map(|images| images.values().map(|image| image.path.clone())));
+            (touched, stale, gone)
+        };
+        if stale + gone > 0 {
+            self.store.log(&forgotten_learned(gone, stale));
+            // Движок помнит, о чём уже сообщил, и о забытой здесь программе
+            // промолчал бы, вернись она под правило сегодня же. Замок
+            // `learned` уже отпущен.
+            if let Some(engine) = self.policy_engine() {
+                engine.forget_reported();
+            }
+        }
+        // Дни — на диск не чаще раза в сутки, как и в `learn`.
+        let daily = touched
+            && self.learned_written.swap(today, std::sync::atomic::Ordering::AcqRel) != today;
+        if unruled || stale + gone > 0 || daily {
             self.persist_learned();
         }
         // Одна программа может прийти и как цель правила, и как виденная.
@@ -653,10 +754,21 @@ impl Shared {
     /// лечь в обратном порядке: какая бы ни была последней, она пишет
     /// самое свежее. Звать без замка `learned`.
     fn persist_learned(&self) {
+        use std::sync::atomic::Ordering;
         let _disk = self.learned_disk.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = self.learned.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Err(e) = self.store.save_learned(&snapshot) {
-            self.store.log(&format!("не удалось записать виденные программы: {e}"));
+        let snapshot = {
+            let learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+            // Под тем же замком, под которым дни и меняются: обновлённое
+            // после снимка снова поднимет отметку.
+            self.learned_dirty.store(false, Ordering::Release);
+            learned.clone()
+        };
+        match self.store.save_learned(&snapshot) {
+            Ok(()) => self.learned_written.store(crate::store::today(), Ordering::Release),
+            Err(e) => {
+                self.learned_dirty.store(true, Ordering::Release);
+                self.store.log(&format!("не удалось записать виденные программы: {e}"));
+            }
         }
     }
 
@@ -689,6 +801,10 @@ impl Shared {
         }
         let apps = shared.standing_apps();
         let mut permitted = Vec::new();
+        // Пропущенные потому, что файла нет. Выученные без файла уже забыты
+        // (`standing_apps`); остаются цели правил, которых пользователь не
+        // убирал, — о них одна строка на пересмотр, а не по строке на каждую.
+        let mut missing: Vec<&std::path::PathBuf> = Vec::new();
         {
             let mut guard = shared.guard.lock().unwrap_or_else(|e| e.into_inner());
             // Движка нет — мы без прав администратора (консольный режим).
@@ -698,12 +814,25 @@ impl Shared {
             for app in &apps {
                 match guard.permit_alive(app) {
                     Ok(_) => permitted.push(app.clone()),
+                    Err(_) if !app.exists() => missing.push(app),
                     Err(e) => shared.store.log(&format!(
                         "запреты на время простоя: {} пропущен — {e}",
                         app.display()
                     )),
                 }
             }
+        }
+        if !missing.is_empty() {
+            const NAMED: usize = 3;
+            let mut names: Vec<String> = missing.iter().take(NAMED).map(|app| app.display().to_string()).collect();
+            if missing.len() > NAMED {
+                names.push(format!("и ещё {}", missing.len() - NAMED));
+            }
+            shared.store.log(&format!(
+                "запреты на время простоя ({why}): пропущено {} — их файлов нет на диске ({})",
+                missing.len(),
+                names.join(", ")
+            ));
         }
 
         let outcome = wfp::Standing::open().and_then(|standing| standing.sync(&permitted));
@@ -767,8 +896,14 @@ impl Shared {
     /// `alone_now` — эта же программа прямо сейчас работает и вне правил.
     /// Такую не запоминаем, а записываем в «сами по себе»; туда же она
     /// попадает, если её когда-то уже видели запущенной отдельно.
+    ///
+    /// Уже известная программа сюда тоже приходит — движок повторяет пару
+    /// «правило, образ» раз в сутки (`redirect::Engine::learn`): так у неё
+    /// обновляется день, по которому давно не виденные забываются. На диск
+    /// это ложится не чаще раза в сутки и тоже из отдельного потока.
     fn learn(shared: &Arc<Shared>, rule: &str, image: &std::path::Path, alone_now: bool) {
-        if !crate::store::worth_remembering(image, &shared.system_root) {
+        use std::sync::atomic::Ordering;
+        if !crate::store::worth_remembering(image, &shared.system_root, &shared.temp_roots) {
             return;
         }
         let key = image.to_string_lossy().to_lowercase();
@@ -779,14 +914,38 @@ impl Shared {
             Shared::set_free(shared, image, "замечена под правилом, но работает и вне его");
             return;
         }
-        {
+        let today = crate::store::today();
+        // `Some(обновлён ли день)` — программа уже известна.
+        let known = {
             let mut learned = shared.learned.lock().unwrap_or_else(|e| e.into_inner());
             let images = learned.entry(rule.to_owned()).or_default();
-            let key = image.to_string_lossy().to_lowercase();
-            if images.contains_key(&key) {
-                return;
+            match images.get_mut(&key) {
+                Some(known) => {
+                    let touched = known.last_seen < today;
+                    if touched {
+                        known.last_seen = today;
+                        shared.learned_dirty.store(true, Ordering::Release);
+                    }
+                    Some(touched)
+                }
+                None => {
+                    images.insert(key, crate::store::LearnedImage::new(image.to_owned(), today));
+                    None
+                }
             }
-            images.insert(key, image.to_owned());
+        };
+        if let Some(touched) = known {
+            // Первый за сегодня — записать; кто занял день, тот и пишет.
+            // Не завёлся поток — допишет следующая запись или остановка.
+            if touched && shared.learned_written.swap(today, Ordering::AcqRel) != today {
+                let worker = shared.clone();
+                let spawned =
+                    std::thread::Builder::new().name("standing".into()).spawn(move || worker.persist_learned());
+                if let Err(e) = spawned {
+                    eprintln!("не удалось завести поток записи виденных программ: {e}");
+                }
+            }
+            return;
         }
         shared.store.log(&format!(
             "под правилом {rule} замечена программа {} — на время простоя службы сеть ей \
@@ -909,7 +1068,7 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .flat_map(|images| images.values().cloned())
+            .flat_map(|images| images.values().map(|image| image.path.clone()))
             .collect();
         for image in images {
             if engine.runs_alone(&image) {

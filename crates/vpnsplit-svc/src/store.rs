@@ -248,6 +248,11 @@ impl Store {
     ///
     /// Нет файла или он битый — пусто: запреты останутся только на самих
     /// целях правил, а остальное служба узнает заново.
+    ///
+    /// Когда образ видели под правилом в последний раз, лежит отдельно, в
+    /// `learned-seen.json` (см. `LEARNED_SEEN_FILE`). Нет этого файла, он
+    /// битый или в нём нет образа — образ считается виденным сегодня: срок
+    /// давности для него начинается заново, а не истекает разом.
     pub fn load_learned(&self) -> Learned {
         let path = self.learned_path();
         let text = match std::fs::read_to_string(&path) {
@@ -258,14 +263,54 @@ impl Store {
                 return Learned::new();
             }
         };
-        learned_from_json(&text).unwrap_or_else(|| {
+        learned_from_json(&text, &self.load_learned_seen(), today()).unwrap_or_else(|| {
             self.log(&format!("{} не разобран; программы под правилами узнаются заново", path.display()));
             Learned::new()
         })
     }
 
+    fn learned_seen_path(&self) -> PathBuf {
+        self.dir.join(LEARNED_SEEN_FILE)
+    }
+
+    fn load_learned_seen(&self) -> LearnedSeen {
+        let path = self.learned_seen_path();
+        // Свои записи кладут дни после программ, и файл дней не старше
+        // файла программ. Старше — значит, `learned.json` после нас писала
+        // прежняя сборка (служба откатывалась): дни у неё не шли, и после
+        // долгого отката все программы разом оказались бы просроченными.
+        let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if let (Some(programs), Some(days)) = (modified(&self.learned_path()), modified(&path)) {
+            if programs > days {
+                self.log(&format!(
+                    "{} старше списка программ (его писала прежняя сборка); срок давности \
+                     выученных программ начинается заново",
+                    path.display()
+                ));
+                return LearnedSeen::new();
+            }
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LearnedSeen::new(),
+            Err(e) => {
+                self.log(&format!("не удалось прочитать {}: {e}", path.display()));
+                return LearnedSeen::new();
+            }
+        };
+        seen_from_json(&text).unwrap_or_else(|| {
+            self.log(&format!(
+                "{} не разобран; срок давности выученных программ начинается заново",
+                path.display()
+            ));
+            LearnedSeen::new()
+        })
+    }
+
+    /// Пишет оба файла: сами программы — в прежнем виде, дни — рядом.
     pub fn save_learned(&self, learned: &Learned) -> std::io::Result<()> {
-        replace_file(&self.learned_path(), learned_to_json(learned).as_bytes(), false)
+        replace_file(&self.learned_path(), learned_to_json(learned).as_bytes(), false)?;
+        replace_file(&self.learned_seen_path(), seen_to_json(learned).as_bytes(), false)
     }
 
     fn alone_path(&self) -> PathBuf {
@@ -545,34 +590,162 @@ fn family_from_json(text: &str) -> Option<Vec<Remembered>> {
 }
 
 /// Программы, виденные под правилами пути B: имя правила → образы. Ключ
-/// образа — путь со сложенным регистром, значение — путь как он есть.
-pub type Learned = std::collections::BTreeMap<String, std::collections::BTreeMap<String, PathBuf>>;
+/// образа — путь со сложенным регистром, значение — путь как он есть и
+/// когда его видели под правилом в последний раз.
+pub type Learned = std::collections::BTreeMap<String, std::collections::BTreeMap<String, LearnedImage>>;
+
+/// Образ, виденный под правилом.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearnedImage {
+    pub path: PathBuf,
+    /// День (с 1 января 1970 года по UTC), когда образ видели под правилом
+    /// в последний раз. По нему забываются те, кого давно нет: см.
+    /// `forget_stale`.
+    pub last_seen: u32,
+}
+
+impl LearnedImage {
+    pub fn new(path: PathBuf, last_seen: u32) -> Self {
+        LearnedImage { path, last_seen }
+    }
+}
+
+/// Сколько дней помнить образ, не виденный под правилом. Пересобранная или
+/// обновлённая программа с хешем или версией в пути (`build-script-build`
+/// cargo, `Code\<хеш>\`, `app-1.0.x\`) оставляла бы старый путь навсегда: к
+/// 28.11.2026 у одного правила `Code.exe` набралось 492 образа, 300 из них
+/// уже без файла. Месяц — с запасом на отпуск: забытая программа, если она
+/// жива, выучится снова при первом же запуске под правилом. Цена: до этого
+/// запуска при остановленной службе она ходит домашним интернетом.
+pub const FORGET_AFTER_DAYS: u32 = 30;
+
+/// Сегодняшний день — номер дня с 1 января 1970 года по UTC. Часы до
+/// этой даты — день 0: сроки тогда просто не истекают раньше времени.
+pub fn today() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| u32::try_from(since.as_secs() / 86_400).unwrap_or(u32::MAX))
+        .unwrap_or(0)
+}
+
+/// Забывает образы, которых под правилом не видели дольше
+/// `FORGET_AFTER_DAYS`, и опустевшие правила. Возвращает, сколько образов
+/// забыто. День в будущем (часы перевели назад) — не повод забывать.
+pub fn forget_stale(learned: &mut Learned, today: u32) -> usize {
+    let mut forgotten = 0;
+    for images in learned.values_mut() {
+        let before = images.len();
+        images.retain(|_, image| today.saturating_sub(image.last_seen) <= FORGET_AFTER_DAYS);
+        forgotten += before - images.len();
+    }
+    learned.retain(|_, images| !images.is_empty());
+    forgotten
+}
+
+/// Забывает образы, файла которых больше нет (`exists` отвечает `false`),
+/// и опустевшие правила. Возвращает, сколько образов забыто.
+///
+/// Запрет на время простоя на несуществующий файл WFP всё равно не ставит,
+/// а каждый пересмотр запретов спотыкался бы о такую запись заново.
+/// Программа, которую переустановят по тому же пути, выучится снова при
+/// первом запуске под правилом.
+pub fn prune_missing(learned: &mut Learned, exists: impl Fn(&Path) -> bool) -> usize {
+    let mut forgotten = 0;
+    for images in learned.values_mut() {
+        let before = images.len();
+        images.retain(|_, image| exists(&image.path));
+        forgotten += before - images.len();
+    }
+    learned.retain(|_, images| !images.is_empty());
+    forgotten
+}
+
+/// Отмечает образы, которые прямо сейчас работают под своими правилами
+/// (`alive` — правило и путь к образу), как виденные сегодня. Возвращает,
+/// изменился ли хоть один день.
+///
+/// Движок сообщает о программе, когда принимает её процесс под присмотр;
+/// программа, которая работает под правилом без перезапуска дольше срока
+/// давности, иначе забылась бы, хотя никуда не делась.
+pub fn mark_seen(learned: &mut Learned, alive: &[(String, PathBuf)], today: u32) -> bool {
+    let mut touched = false;
+    for (rule, path) in alive {
+        let key = path.to_string_lossy().to_lowercase();
+        if let Some(image) = learned.get_mut(rule).and_then(|images| images.get_mut(&key)) {
+            if image.last_seen < today {
+                image.last_seen = today;
+                touched = true;
+            }
+        }
+    }
+    touched
+}
 
 const LEARNED_FILE: &str = "learned.json";
 
+/// Дни «видели под правилом»: путь к образу со сложенным регистром → день.
+///
+/// Отдельным файлом, а не в `learned.json`: если новая служба не
+/// поднимется, установщик вернёт прежнюю сборку, а та нового вида
+/// `learned.json` не разберёт — сочтёт битым, останется без запретов на
+/// время простоя у всех выученных программ и перепишет файл пустым. Лишний
+/// файл рядом прежней сборке не мешает, а дни, которых в нём не окажется
+/// после такого отката, просто начнутся заново.
+const LEARNED_SEEN_FILE: &str = "learned-seen.json";
+
+type LearnedSeen = std::collections::BTreeMap<String, u32>;
+
+/// Запись — `{ "правило": ["путь", ...] }`, тот же вид, что у прежних сборок.
 fn learned_to_json(learned: &Learned) -> String {
     let mut object = serde_json::Map::new();
     for (rule, images) in learned {
         let list: Vec<serde_json::Value> = images
             .values()
-            .map(|path| serde_json::Value::String(path.to_string_lossy().into_owned()))
+            .map(|image| serde_json::Value::String(image.path.to_string_lossy().into_owned()))
             .collect();
         object.insert(rule.clone(), serde_json::Value::Array(list));
     }
     serde_json::Value::Object(object).to_string()
 }
 
-fn learned_from_json(text: &str) -> Option<Learned> {
+/// `None` — это не наша запись: хоть один непонятный элемент — и
+/// неизвестно, чему в ней верить. День образа берётся из `seen`, а кого
+/// там нет — тот виден `today`.
+fn learned_from_json(text: &str, seen: &LearnedSeen, today: u32) -> Option<Learned> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let mut learned = Learned::new();
     for (rule, list) in value.as_object()? {
         let images = learned.entry(rule.clone()).or_default();
         for item in list.as_array()? {
             let path = PathBuf::from(item.as_str()?);
-            images.insert(path.to_string_lossy().to_lowercase(), path);
+            let key = path.to_string_lossy().to_lowercase();
+            let last_seen = seen.get(&key).copied().unwrap_or(today);
+            images.insert(key, LearnedImage::new(path, last_seen));
         }
     }
     Some(learned)
+}
+
+/// Запись — `{ "путь со сложенным регистром": день }`. Образ под двумя
+/// правилами — одна строка, с самым поздним днём.
+fn seen_to_json(learned: &Learned) -> String {
+    let mut seen = LearnedSeen::new();
+    for (key, image) in learned.values().flatten() {
+        let day = seen.entry(key.clone()).or_insert(image.last_seen);
+        *day = (*day).max(image.last_seen);
+    }
+    let object: serde_json::Map<String, serde_json::Value> =
+        seen.into_iter().map(|(key, day)| (key, serde_json::Value::from(day))).collect();
+    serde_json::Value::Object(object).to_string()
+}
+
+fn seen_from_json(text: &str) -> Option<LearnedSeen> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    value
+        .as_object()?
+        .iter()
+        .map(|(key, day)| Some((key.clone(), u32::try_from(day.as_u64()?).ok()?)))
+        .collect()
 }
 
 /// Программы, которые запускаются и сами по себе, не только под правилом:
@@ -617,14 +790,77 @@ fn alone_from_json(text: &str) -> Option<Alone> {
 /// командные окна и сценарии машины. Поэтому программы из каталога Windows
 /// не запоминаются. Цена названа честно: такие потомки на время простоя
 /// службы остаются с домашним интернетом.
-pub fn worth_remembering(image: &Path, system_root: &Path) -> bool {
-    let image = image.to_string_lossy().to_lowercase();
-    let root = system_root.to_string_lossy().to_lowercase();
-    let root = root.trim_end_matches('\\');
-    if root.is_empty() {
-        return true;
+///
+/// Не запоминаются и образы-однодневки: из временных каталогов
+/// (`temp_roots` — свои `%TEMP%`/`%TMP%` службы и `%SystemRoot%\Temp`, и
+/// `...\AppData\Local\Temp\...` любого пользователя) и сценарии сборки cargo
+/// (`...\target\<профиль>\build\<пакет>-<хеш>\build-script-*.exe`). Запрет на
+/// такой путь бесполезен — в следующий раз путь будет другим, — а запись о
+/// нём остаётся: к 28.11.2026 у одного правила `Code.exe` из 492 выученных
+/// образов 292 лежали в `Temp`, 51 — в `target`. Цена та же: такие потомки
+/// на время простоя службы остаются с домашним интернетом.
+pub fn worth_remembering(image: &Path, system_root: &Path, temp_roots: &[PathBuf]) -> bool {
+    let parts = folded_parts(image);
+    if within(&parts, &folded_parts(system_root)) {
+        return false;
     }
-    !(image.starts_with(root) && image[root.len()..].starts_with('\\'))
+    if temp_roots.iter().any(|root| within(&parts, &folded_parts(root))) {
+        return false;
+    }
+    // Временный каталог любого пользователя: служба не знает, чей профиль
+    // где, и `%TEMP%` у неё свой, системный.
+    let folders = parts.len().saturating_sub(1);
+    if parts[..folders].windows(3).any(|w| w == ["appdata", "local", "temp"]) {
+        return false;
+    }
+    !is_build_script(&parts)
+}
+
+/// Сценарий сборки cargo: имя `build-script-*`, а выше по пути — каталог
+/// `target` и где-то под ним `build`. Сравниваются части пути целиком: имя
+/// вроде `attempt` или `rebuild` за `target` или `build` не сойдёт.
+fn is_build_script(parts: &[String]) -> bool {
+    let Some((name, folders)) = parts.split_last() else { return false };
+    if !name.starts_with("build-script-") {
+        return false;
+    }
+    folders
+        .iter()
+        .position(|part| part == "target")
+        .is_some_and(|target| folders[target + 1..].iter().any(|part| part == "build"))
+}
+
+/// Временные каталоги, программы из которых не запоминаются (см.
+/// `worth_remembering`): `%TEMP%` и `%TMP%` самой службы и
+/// `%SystemRoot%\Temp`. Считается один раз при старте службы, как и
+/// каталог Windows. Неполные пути отбрасываются: относительный `%TEMP%`
+/// считался бы от текущего каталога службы, а это не временный каталог.
+pub fn temp_roots(system_root: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = ["TEMP", "TMP"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain([system_root.join("Temp")])
+        .filter(|root| root.is_absolute())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    roots.retain(|root| seen.insert(folded_parts(root)));
+    roots
+}
+
+/// Части пути со сложенным регистром: буква диска (или `\\сервер\общая`),
+/// корень, имена каталогов и файла. Части `.` и `..` не трогаются: пути
+/// образов приходят от Windows полными.
+fn folded_parts(path: &Path) -> Vec<String> {
+    path.components().map(|part| part.as_os_str().to_string_lossy().to_lowercase()).collect()
+}
+
+/// Лежит ли путь с частями `parts` внутри каталога с частями `dir`. Каталог
+/// без единого имени (пустой или голый `C:\`) — не каталог: иначе пустая
+/// переменная окружения закрыла бы весь диск.
+fn within(parts: &[String], dir: &[String]) -> bool {
+    let named = dir.iter().any(|part| part != "\\" && !part.ends_with(':'));
+    named && parts.len() > dir.len() && parts.starts_with(dir)
 }
 
 /// Права файла с ключами: SYSTEM и администраторы, и ничего от каталога
@@ -1054,18 +1290,118 @@ mod tests {
     #[test]
     fn system_tools_are_not_remembered_and_real_programs_are() {
         let root = Path::new(r"C:\Windows");
+        let worth = |image: &str| worth_remembering(Path::new(image), root, &[]);
         // Потомки-инструменты: запрет на них задел бы всю машину.
-        assert!(!worth_remembering(Path::new(r"C:\Windows\System32\cmd.exe"), root));
-        assert!(!worth_remembering(Path::new(r"c:\windows\system32\CURL.EXE"), root));
-        assert!(!worth_remembering(Path::new(r"C:\WINDOWS\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"), root));
+        assert!(!worth(r"C:\Windows\System32\cmd.exe"));
+        assert!(!worth(r"c:\windows\system32\CURL.EXE"));
+        assert!(!worth(r"C:\WINDOWS\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"));
         // Настоящие программы — запоминаются.
-        assert!(worth_remembering(Path::new(r"C:\Program Files\Mozilla Firefox\firefox.exe"), root));
-        assert!(worth_remembering(Path::new(r"C:\Users\k\Desktop\Firefox.exe"), root));
+        assert!(worth(r"C:\Program Files\Mozilla Firefox\firefox.exe"));
+        assert!(worth(r"C:\Users\k\Desktop\Firefox.exe"));
         // Каталог, который только начинается так же, — не каталог Windows.
-        assert!(worth_remembering(Path::new(r"C:\WindowsApps\tool.exe"), root));
-        assert!(worth_remembering(Path::new(r"C:\Windows.old\System32\cmd.exe"), root));
+        assert!(worth(r"C:\WindowsApps\tool.exe"));
+        assert!(worth(r"C:\Windows.old\System32\cmd.exe"));
         // Косая на конце в переменной окружения ничего не меняет.
-        assert!(!worth_remembering(Path::new(r"C:\Windows\explorer.exe"), Path::new(r"C:\Windows\")));
+        assert!(!worth_remembering(Path::new(r"C:\Windows\explorer.exe"), Path::new(r"C:\Windows\"), &[]));
+        // Пустой каталог Windows — не «весь диск».
+        assert!(worth_remembering(Path::new(r"C:\Program Files\a.exe"), Path::new(""), &[]));
+    }
+
+    #[test]
+    fn programs_from_temporary_folders_are_not_remembered() {
+        let root = Path::new(r"C:\Windows");
+        let temps = [PathBuf::from(r"D:\Tmp\svc"), PathBuf::from(r"C:\Windows\Temp")];
+        let worth = |image: &str| worth_remembering(Path::new(image), root, &temps);
+        // Временные каталоги службы и Windows.
+        assert!(!worth(r"D:\TMP\svc\setup-1234\setup.exe"));
+        assert!(!worth(r"C:\Windows\Temp\x\installer.exe"));
+        // Временный каталог любого пользователя — по частям пути.
+        assert!(!worth(r"C:\Users\k\AppData\Local\Temp\vscode-1a2b\tool.exe"));
+        assert!(!worth(r"E:\Profiles\Другой\appdata\LOCAL\temp\a.exe"));
+        // Похожее, но не то: часть пути только содержит «temp» или идёт не
+        // под `AppData\Local`; соседний с временным каталог.
+        assert!(worth(r"C:\Users\k\AppData\Local\Templates\app.exe"));
+        assert!(worth(r"C:\Users\k\AppData\Roaming\Temp\app.exe"));
+        assert!(worth(r"C:\Users\k\attempt\temp.exe"));
+        assert!(worth(r"D:\Tmp\svc-old\app.exe"));
+        // Голый корень диска в `%TEMP%` не закрывает весь диск.
+        assert!(worth_remembering(Path::new(r"D:\Games\game.exe"), root, &[PathBuf::from(r"D:\")]));
+    }
+
+    #[test]
+    fn cargo_build_scripts_are_not_remembered() {
+        let root = Path::new(r"C:\Windows");
+        let worth = |image: &str| worth_remembering(Path::new(image), root, &[]);
+        assert!(!worth(r"G:\src\vpnsplit\target\debug\build\serde-0a1b2c\build-script-build.exe"));
+        assert!(!worth(
+            r"G:\src\x\TARGET\x86_64-pc-windows-msvc\release\Build\ring-9f\Build-Script-Main.exe"
+        ));
+        // Сама собранная программа — настоящая, её запоминаем.
+        assert!(worth(r"G:\src\vpnsplit\target\debug\vpnsplit-svc.exe"));
+        // Имя то же, но не под `target\...\build`.
+        assert!(worth(r"G:\src\x\build\build-script-build.exe"));
+        assert!(worth(r"G:\src\x\target\debug\build-script-build.exe"));
+        // `build` раньше `target` — не каталог сборки cargo.
+        assert!(worth(r"G:\build\x\target\build-script-build.exe"));
+        // Части пути сравниваются целиком.
+        assert!(worth(r"G:\targets\debug\rebuild\build-script-build.exe"));
+        assert!(worth(r"G:\src\x\target\debug\build\a-1\my-build-script-build.exe"));
+    }
+
+    #[test]
+    fn temporary_roots_are_absolute_and_include_windows_temp() {
+        let roots = temp_roots(Path::new(r"C:\Windows"));
+        assert!(roots.contains(&PathBuf::from(r"C:\Windows\Temp")), "{roots:?}");
+        assert!(roots.iter().all(|root| root.is_absolute()), "{roots:?}");
+    }
+
+    fn image(path: &str, last_seen: u32) -> (String, LearnedImage) {
+        (path.to_lowercase(), LearnedImage::new(PathBuf::from(path), last_seen))
+    }
+
+    #[test]
+    fn programs_without_a_file_are_forgotten() {
+        let mut learned = Learned::new();
+        learned.insert("a".to_owned(), [image(r"C:\a\live.exe", 1), image(r"C:\a\gone.exe", 1)].into());
+        learned.insert("b".to_owned(), [image(r"C:\b\gone.exe", 1)].into());
+        let alive = |path: &Path| path.to_string_lossy().contains("live");
+        assert_eq!(prune_missing(&mut learned, alive), 2);
+        // Опустевшее правило забыто целиком.
+        assert_eq!(learned.keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(learned["a"].keys().collect::<Vec<_>>(), [r"c:\a\live.exe"]);
+        // Второй проход забывать уже нечего.
+        assert_eq!(prune_missing(&mut learned, alive), 0);
+    }
+
+    #[test]
+    fn programs_not_seen_for_a_month_are_forgotten() {
+        let today = 20_000;
+        let mut learned = Learned::new();
+        learned.insert(
+            "a".to_owned(),
+            [
+                image(r"C:\fresh.exe", today),
+                image(r"C:\edge.exe", today - FORGET_AFTER_DAYS),
+                image(r"C:\old.exe", today - FORGET_AFTER_DAYS - 1),
+                // День из будущего: часы перевели назад — не забываем.
+                image(r"C:\future.exe", today + 5),
+            ]
+            .into(),
+        );
+        learned.insert("b".to_owned(), [image(r"C:\ancient.exe", 0)].into());
+        assert_eq!(forget_stale(&mut learned, today), 2);
+        assert_eq!(learned.keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            learned["a"].keys().collect::<Vec<_>>(),
+            [r"c:\edge.exe", r"c:\fresh.exe", r"c:\future.exe"]
+        );
+        assert_eq!(forget_stale(&mut learned, today), 0);
+    }
+
+    #[test]
+    fn today_is_a_plausible_day() {
+        // 1 января 2025 года — день 20089.
+        assert!(today() > 20_089);
     }
 
     #[test]
@@ -1075,14 +1411,71 @@ mod tests {
         learned
             .entry("exe:c:\\users\\k\\desktop\\firefox.exe".to_owned())
             .or_default()
-            .insert(firefox.to_string_lossy().to_lowercase(), firefox.clone());
+            .insert(firefox.to_string_lossy().to_lowercase(), LearnedImage::new(firefox.clone(), 20_420));
         let text = learned_to_json(&learned);
-        assert_eq!(learned_from_json(&text), Some(learned));
-        // Написание пути сохраняется как было: его увидит человек.
-        assert!(text.contains("Mozilla Firefox"), "{text}");
-        assert_eq!(learned_from_json("[]"), None);
-        assert_eq!(learned_from_json(r#"{"правило":"не список"}"#), None);
-        assert_eq!(learned_from_json(r#"{"правило":[1]}"#), None);
+        let seen = seen_from_json(&seen_to_json(&learned)).unwrap();
+        // День хранится рядом, и при чтении сегодняшний его не подменяет.
+        assert_eq!(learned_from_json(&text, &seen, 99_999), Some(learned));
+        assert_eq!(seen, LearnedSeen::from([(firefox.to_string_lossy().to_lowercase(), 20_420)]));
+        // Сам список — в прежнем виде, только пути: его читает и прежняя
+        // сборка, если служба откатится.
+        assert_eq!(
+            text,
+            r#"{"exe:c:\\users\\k\\desktop\\firefox.exe":["C:\\Program Files\\Mozilla Firefox\\firefox.exe"]}"#
+        );
+        assert_eq!(learned_from_json("[]", &seen, 1), None);
+        assert_eq!(learned_from_json(r#"{"правило":"не список"}"#, &seen, 1), None);
+        assert_eq!(learned_from_json(r#"{"правило":[1]}"#, &seen, 1), None);
+        assert_eq!(learned_from_json(r#"{"правило":[{"path":"C:\\a.exe"}]}"#, &seen, 1), None);
+        // Чужая запись дней — не наша целиком.
+        assert_eq!(seen_from_json("[]"), None);
+        assert_eq!(seen_from_json(r#"{"c:\\a.exe":-1}"#), None);
+        assert_eq!(seen_from_json(r#"{"c:\\a.exe":4294967296}"#), None);
+        assert_eq!(seen_from_json(r#"{"c:\\a.exe":"вчера"}"#), None);
+    }
+
+    #[test]
+    fn a_program_without_a_recorded_day_is_seen_today() {
+        // Так пишут и прежние сборки: образ — просто строка пути.
+        let text = r#"{"exe:c:\\code\\code.exe":["C:\\Code\\Code.exe","C:\\Git\\git.exe"]}"#;
+        // Дней нет вовсе: файла не было.
+        let learned = learned_from_json(text, &LearnedSeen::new(), 20_420).unwrap();
+        let images = &learned["exe:c:\\code\\code.exe"];
+        assert_eq!(images[r"c:\code\code.exe"], LearnedImage::new(PathBuf::from(r"C:\Code\Code.exe"), 20_420));
+        assert_eq!(images[r"c:\git\git.exe"].last_seen, 20_420);
+        // День есть только у одного: второй — сегодня.
+        let seen = LearnedSeen::from([(r"c:\code\code.exe".to_owned(), 7)]);
+        let learned = learned_from_json(text, &seen, 9).unwrap();
+        let images = &learned["exe:c:\\code\\code.exe"];
+        assert_eq!(images[r"c:\code\code.exe"].last_seen, 7);
+        assert_eq!(images[r"c:\git\git.exe"].last_seen, 9);
+    }
+
+    #[test]
+    fn a_program_under_two_rules_keeps_its_latest_day() {
+        let mut learned = Learned::new();
+        learned.insert("a".to_owned(), [image(r"C:\git.exe", 5)].into());
+        learned.insert("b".to_owned(), [image(r"C:\Git.exe", 8)].into());
+        assert_eq!(seen_from_json(&seen_to_json(&learned)), Some(LearnedSeen::from([(r"c:\git.exe".to_owned(), 8)])));
+    }
+
+    #[test]
+    fn programs_running_under_their_rule_are_seen_today() {
+        let mut learned = Learned::new();
+        learned.insert("a".to_owned(), [image(r"C:\a.exe", 3), image(r"C:\b.exe", 3)].into());
+        learned.insert("b".to_owned(), [image(r"C:\c.exe", 3)].into());
+        let alive = [
+            ("a".to_owned(), PathBuf::from(r"C:\A.EXE")),
+            // Под другим правилом образ не выучен — и не отмечается.
+            ("a".to_owned(), PathBuf::from(r"C:\c.exe")),
+            ("нет".to_owned(), PathBuf::from(r"C:\b.exe")),
+        ];
+        assert!(mark_seen(&mut learned, &alive, 10));
+        assert_eq!(learned["a"][r"c:\a.exe"].last_seen, 10);
+        assert_eq!(learned["a"][r"c:\b.exe"].last_seen, 3);
+        assert_eq!(learned["b"][r"c:\c.exe"].last_seen, 3);
+        // Второй раз за день менять нечего.
+        assert!(!mark_seen(&mut learned, &alive, 10));
     }
 
     #[test]
@@ -1111,13 +1504,44 @@ mod tests {
         learned
             .entry("правило".to_owned())
             .or_default()
-            .insert("c:\\a.exe".to_owned(), PathBuf::from(r"C:\a.exe"));
+            .insert("c:\\a.exe".to_owned(), LearnedImage::new(PathBuf::from(r"C:\a.exe"), 20_420));
         store.save_learned(&learned).unwrap();
+        assert!(store.learned_seen_path().exists());
         // В отличие от записи о процессах, читается сколько угодно раз.
         assert_eq!(store.load_learned(), learned);
         assert_eq!(store.load_learned(), learned);
+        // Дней нет или они битые — программы те же, виденные сегодня.
+        std::fs::write(store.learned_seen_path(), "мусор").unwrap();
+        let reread = store.load_learned();
+        assert_eq!(reread["правило"]["c:\\a.exe"].path, PathBuf::from(r"C:\a.exe"));
+        assert_eq!(reread["правило"]["c:\\a.exe"].last_seen, today());
+        std::fs::remove_file(store.learned_seen_path()).unwrap();
+        assert_eq!(store.load_learned()["правило"]["c:\\a.exe"].last_seen, today());
         std::fs::write(store.learned_path(), "мусор").unwrap();
         assert!(store.load_learned().is_empty());
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn days_older_than_the_list_of_programs_are_not_trusted() {
+        // Служба откатывалась: прежняя сборка переписала `learned.json`, а
+        // дни остались от нас — давние.
+        let store = scratch("learned-rollback");
+        let mut learned = Learned::new();
+        learned.insert("правило".to_owned(), [image(r"C:\a.exe", 5)].into());
+        store.save_learned(&learned).unwrap();
+        assert_eq!(store.load_learned()["правило"]["c:\\a.exe"].last_seen, 5);
+        let days = std::fs::metadata(store.learned_seen_path()).unwrap().modified().unwrap();
+        std::fs::write(store.learned_path(), r#"{"правило":["C:\\a.exe","C:\\b.exe"]}"#).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(store.learned_path())
+            .unwrap()
+            .set_modified(days + std::time::Duration::from_secs(60))
+            .unwrap();
+        let reread = store.load_learned();
+        assert_eq!(reread["правило"]["c:\\a.exe"].last_seen, today());
+        assert_eq!(reread["правило"]["c:\\b.exe"].last_seen, today());
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
@@ -1297,7 +1721,7 @@ mod tests {
 
     #[test]
     fn logs_and_leftovers_are_not_worth_carrying() {
-        for name in ["policy.json", "vpn-3.ovpn", "vpn-3.pass", "no-update", "learned.json", "service.logic"] {
+        for name in ["policy.json", "vpn-3.ovpn", "vpn-3.pass", "no-update", "learned.json", "learned-seen.json", "service.logic"] {
             assert!(worth_carrying(name), "{name}");
         }
         for name in ["service.log", "SERVICE.LOG.1", "openvpn-2.log", "setup.log", "vpn-1.tmp", "policy.json.broken"] {
