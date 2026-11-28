@@ -6,4 +6,5 @@
 /docs/
 *.pem
 /config/*.ovpn
-/scripts/
+/scripts/*
+!/scripts/make-setup.ps1
