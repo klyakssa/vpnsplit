@@ -77,14 +77,29 @@ IPv6 не поддерживается.
 ```
 cargo build --workspace
 cargo test --workspace
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-setup.ps1
 ```
 
-Последняя команда собирает `dist\vpnsplit-setup.exe`. Такая сборка — «для
-разработки»: сама она не обновляется. Выпуски делает
-`scripts\make-release.ps1`, ему нужен ключ автора
-(`scripts\new-release-key.ps1` создаёт свой — для своей ветки программы со
-своим адресом выпусков).
+Установщик вшивает в себя готовые файлы программы, поэтому собирается в два
+шага: выпускная сборка того, что он ставит, затем сам установщик с каталогом
+этих файлов в переменной `VPNSPLIT_PAYLOAD`:
+
+```
+cargo build --release -p vpnsplit-svc -p vpnsplit-ui -p vpnsplit-launch -p vpnsplit-hook
+mkdir target\payload
+copy target\release\vpnsplit-svc.exe target\payload
+copy target\release\vpnsplit-ui.exe target\payload
+copy target\release\vpnsplit-launch.exe target\payload
+copy target\release\vpnsplit_hook.dll target\payload
+copy vendor\windivert\WinDivert.dll target\payload
+copy vendor\windivert\WinDivert64.sys target\payload
+set VPNSPLIT_PAYLOAD=%CD%\target\payload
+cargo build --release -p vpnsplit-setup
+```
+
+Получится `target\release\vpnsplit-setup.exe`. Такая сборка — «для
+разработки»: сама она не обновляется. Выпуски подписывает автор своим
+ключом; для своей ветки программы со своим адресом выпусков нужен свой ключ,
+его открытая половина записывается в `crates\vpnsplit-svc\src\update_key.rs`.
 
 ## Лицензия
 

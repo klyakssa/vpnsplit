@@ -168,8 +168,8 @@ fn version() -> String {
 
 fn install(quiet: bool) -> Result<Option<String>, String> {
     if payload::PAYLOAD.is_empty() {
-        return Err("этот установщик собран без содержимого. Собрать настоящий: \
-                    scripts\\make-setup.ps1"
+        return Err("этот установщик собран без содержимого. Как собрать настоящий \
+                    (переменная VPNSPLIT_PAYLOAD), написано в README"
             .to_owned());
     }
     let dir = install_dir()?;
