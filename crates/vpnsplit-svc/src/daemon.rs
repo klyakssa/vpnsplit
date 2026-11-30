@@ -637,6 +637,10 @@ impl Shared {
                 // просили пускать мимо туннеля, и без туннеля оно сеть не
                 // теряет.
                 .filter(|rule| rule.routing == vpnsplit_core::Routing::Tunnel)
+                // Так же и приложение, которому человек разрешил без VPN
+                // ходить напрямую («блокировать, если не через VPN» снято):
+                // запрет оборвал бы ровно то, что разрешено.
+                .filter(|rule| rule.blocks_outside())
                 .filter_map(|rule| match &rule.target {
                     vpnsplit_core::AppTarget::Executable(path) => Some(path.clone()),
                     vpnsplit_core::AppTarget::Package(_) => None,
@@ -679,13 +683,17 @@ impl Shared {
     /// больше нет, и тех, кого под правилом давно не видели, — чтобы такие
     /// записи не доживали до следующего старта службы.
     fn standing_apps(&self) -> Vec<std::path::PathBuf> {
-        let (mut apps, rules) = {
+        let (mut apps, rules, open) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let apps: Vec<std::path::PathBuf> = state
                 .policy
                 .rules
                 .iter()
                 .filter(|rule| rule.routing == vpnsplit_core::Routing::Tunnel)
+                // Приложению, которому без VPN разрешено напрямую, сеть на
+                // время простоя тоже не закрывается: служба не работает —
+                // VPN ему не дать, а блокировать его человек не велел.
+                .filter(|rule| rule.blocks_outside())
                 .filter_map(|rule| match &rule.target {
                     vpnsplit_core::AppTarget::Executable(path) => Some(path.clone()),
                     // Пакеты Store опознаются не по пути; запрета на время
@@ -695,7 +703,11 @@ impl Shared {
                 .collect();
             let rules: Vec<String> =
                 state.policy.divert_targets().iter().map(|target| target.key()).collect();
-            (apps, rules)
+            // Выученные программы таких правил остаются в памяти (правило-то
+            // есть, и выбор могут вернуть), но под запреты не идут.
+            let open: std::collections::HashSet<String> =
+                state.policy.direct_when_down().into_iter().collect();
+            (apps, rules, open)
         };
         // Кто работает под правилами прямо сейчас — у тех день обновится до
         // чистки по сроку: программа, запущенная месяц назад и с тех пор
@@ -725,7 +737,12 @@ impl Shared {
             let stale = crate::store::forget_stale(&mut learned, today);
             // Выученное между двумя замками в `missing` не попало и остаётся.
             let gone = crate::store::prune_missing(&mut learned, |path| !missing.contains(path));
-            apps.extend(learned.values().flat_map(|images| images.values().map(|image| image.path.clone())));
+            apps.extend(
+                learned
+                    .iter()
+                    .filter(|(rule, _)| !open.contains(*rule))
+                    .flat_map(|(_, images)| images.values().map(|image| image.path.clone())),
+            );
             (touched, stale, gone)
         };
         if stale + gone > 0 {
@@ -1135,6 +1152,9 @@ impl Shared {
         let engine = self.policy_engine();
         let divert = self.engine().map(|engine| engine.summary());
         let live = engine.as_ref().map(|engine| engine.live_rules()).unwrap_or_default();
+        // Прямые соединения: закрывшиеся выбрасываются здесь же, по свежей
+        // таблице TCP, — по вопросу о состоянии, а не по пакетам.
+        let direct = engine.as_ref().map(|engine| engine.direct_summary()).unwrap_or_default();
         let counted = engine.map(|engine| engine.rule_traffic()).unwrap_or_default();
         let supervised = self.supervised_among(&live);
         let standing = self.standing.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1151,10 +1171,21 @@ impl Shared {
             .into_iter()
             .filter_map(|target| {
                 let key = target.key();
-                let (_, seen, processes) = counted.iter().find(|(rule, _, _)| *rule == key)?;
+                let counted = counted.iter().find(|(rule, _, _)| *rule == key);
+                let found = direct.iter().find(|(rule, _, _)| *rule == key);
+                // Прямые соединения бывают и у правила без счёта: служба
+                // стартовала при работающем приложении, и с тех пор оно
+                // ничего нового не открыло.
+                if counted.is_none() && found.is_none() {
+                    return None;
+                }
+                let (seen, processes) =
+                    counted.map(|(_, seen, processes)| (*seen, *processes)).unwrap_or_default();
+                let (direct, direct_epoch) =
+                    found.map(|(_, count, epoch)| (*count, *epoch)).unwrap_or_default();
                 Some(vpnsplit_core::RuleTraffic {
                     target,
-                    processes: *processes,
+                    processes,
                     connects: seen.connects,
                     led: seen.led,
                     past: seen.past,
@@ -1162,6 +1193,9 @@ impl Shared {
                     v6: seen.v6,
                     local: seen.local,
                     udp: seen.udp,
+                    bypass: seen.bypass,
+                    direct,
+                    direct_epoch,
                 })
             })
             .collect();
@@ -1180,6 +1214,7 @@ impl Shared {
             build: vpnsplit_core::BUILD,
             divert_error: self.divert_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             updates: Some(updates),
+            per_rule_block: true,
         };
         drop(state);
         // DNS подключения — для лончера: он передаст его hook.dll. В
@@ -1278,9 +1313,9 @@ impl Shared {
         if shared.leaving.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let (targets, mode) = {
+        let (targets, mode, open) = {
             let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            (state.policy.divert_targets(), state.policy.mode)
+            (state.policy.divert_targets(), state.policy.mode, state.policy.direct_when_down())
         };
         if mode != vpnsplit_core::Mode::OnlySelected && !targets.is_empty() {
             // Молчать здесь нельзя: пользователь считал бы, что защита
@@ -1323,6 +1358,7 @@ impl Shared {
 
         let watch = crate::redirect::Watch::Rules(targets);
         if let Some(engine) = shared.engine() {
+            engine.set_open(open);
             engine.retarget(watch);
             return;
         }
@@ -1355,9 +1391,15 @@ impl Shared {
         // До начала перехвата: первое же соединение должно застать
         // родословную уже восстановленной. Под `engine_serial` — поэтому
         // запись достаётся ровно одному движку.
-        if shared.family_unread.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        //
+        // Он же — первый движок после старта службы: приложения, которые
+        // он принял, работали до неё, и их соединения могли пойти мимо VPN.
+        let first = shared.family_unread.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if first {
             engine.restore(&shared.store.take_family());
         }
+        // Кому без VPN можно напрямую — тоже до первого пакета.
+        engine.set_open(open);
         // И дорожки — до начала: первое же соединение должно уйти в своё
         // подключение, а не в то, которое нашлось.
         {
@@ -1376,8 +1418,17 @@ impl Shared {
         }
         *shared.divert_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *shared.engine.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(EngineSlot { engine, from_policy: true });
+            Some(EngineSlot { engine: engine.clone(), from_policy: true });
         shared.store.log(&format!("{why}: путь B поднят по списку"));
+        // Служба стартовала, а приложения из списка уже работали: их
+        // соединения, открытые без неё (или уведённые прежним её
+        // экземпляром, чья таблица ушла вместе с ним), — мимо VPN. Найти
+        // их сейчас, когда перехват стоит: окно спросит, переводить ли.
+        // Движок, поднятый позже правкой списка, этого не делает: добавить
+        // правило при открытом приложении — не повод рвать его соединения.
+        if first {
+            engine.offer_at_start();
+        }
     }
 
     /// Опыт из консоли: включить путь B на заданное время по подстроке.
@@ -2102,6 +2153,19 @@ fn handle(mut connection: Connection, shared: Arc<Shared>, watch: &Watch, first:
                     Response::Ok
                 }
                 Err(e) => Response::Error(e),
+            },
+            // Перевести прямые соединения приложения в VPN. Решает и
+            // проверяет движок: что рвать, тот ли процесс, есть ли куда.
+            Request::MoveToTunnel { rule } => match shared.policy_engine() {
+                Some(engine) => match engine.move_to_tunnel(&rule.key()) {
+                    Ok(moved) => Response::Moved(moved),
+                    Err(e) => Response::Error(e),
+                },
+                None => Response::Error(
+                    "путь B не поднят: переводить нечего — соединения мимо VPN ищет и рвёт \
+                     только перехват"
+                        .to_owned(),
+                ),
             },
             Request::CheckKillswitch(app) => match Shared::check_killswitch(&shared, &app) {
                 Ok(()) => Response::Ok,

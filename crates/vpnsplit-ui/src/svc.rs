@@ -20,6 +20,10 @@ pub const WM_LINK: u32 = WM_APP + 2;
 pub const WM_REPLY: u32 = WM_APP + 3;
 /// Щелчок по значку в трее.
 pub const WM_TRAY: u32 = WM_APP + 4;
+/// Пора посмотреть, не надо ли спросить о переводе соединений в VPN: пришло
+/// состояние службы или окно показали. Окно шлёт его само себе, чтобы
+/// вопрос задавался из верхнего обработчика, а не изнутри чужого.
+pub const WM_OFFER: u32 = WM_APP + 5;
 
 /// Окно между попытками подключения, когда службы нет. Это единственное
 /// повторяющееся действие в программе; по бюджету Этапа 10 — раз в две
@@ -55,6 +59,8 @@ pub enum Reply {
     SettingsState(u64, Status),
     /// Тот же вопрос, но служба не ответила: номер нажатия и почему.
     SettingsFailed(u64, String),
+    /// Служба перевела соединения в VPN; внутри — что сказать.
+    Moved(String),
     /// Установленные приложения из Store: название и семейство пакета.
     /// Спрашивает не службу, а оболочку Windows, но ждать её в потоке
     /// окна так же нельзя.
@@ -292,6 +298,54 @@ pub fn set_auto_update(target: Target, on: bool, done: String) {
     );
 }
 
+/// Перевести в VPN соединения этих приложений, которые идут мимо него: цель
+/// правила и имя для человека. По запросу на приложение, ответы — одной
+/// строкой. Старая служба запроса не знает — `outdated` скажет словами.
+pub fn move_to_tunnel(target: Target, rules: Vec<(AppTarget, String)>) {
+    spawn(
+        move || {
+            let mut said = Vec::new();
+            let mut failure = None;
+            for (rule, name) in rules {
+                match ask(Request::MoveToTunnel { rule }) {
+                    Ok(Response::Moved(outcome)) => said.push(moved_text(&name, &outcome)),
+                    Ok(Response::Error(e)) => failure = Some(format!("{name}: {}", outdated(e))),
+                    Ok(other) => failure = Some(format!("служба ответила неожиданно: {other:?}")),
+                    Err(e) => failure = Some(format!("служба не отвечает: {e}")),
+                }
+            }
+            match failure {
+                Some(text) if said.is_empty() => Reply::Failed(text),
+                Some(text) => Reply::Failed(format!("{}; {text}", said.join("; "))),
+                None => Reply::Moved(said.join("; ")),
+            }
+        },
+        target,
+    );
+}
+
+/// Итог перевода одного приложения — для подсказки.
+fn moved_text(name: &str, outcome: &vpnsplit_core::Moved) -> String {
+    if outcome.moved == 0 && outcome.failed == 0 {
+        return format!("{name}: переводить уже нечего — соединения закрылись или уже не прямые");
+    }
+    let mut parts = Vec::new();
+    if outcome.moved > 0 {
+        let mut part =
+            format!("оборвано соединений {}, приложение переподключится через VPN", outcome.moved);
+        if outcome.skipped > 0 {
+            // «Не тронуто» — и закрывшиеся, и ставшие не прямыми, и те,
+            // чей процесс сменился: служба их не различает в ответе.
+            part.push_str(&format!(" (ещё {} не тронуто: закрылись или уже не прямые)", outcome.skipped));
+        }
+        parts.push(part);
+    }
+    if outcome.failed > 0 {
+        parts.push(format!("оборвать не удалось {}", outcome.failed));
+    }
+    format!("{name}: {}", parts.join("; "))
+}
+
 /// Проверить обновление сейчас. Служба отвечает сразу, а проверяет в своём
 /// потоке: чем кончилось, видно потом в «Настройках…».
 pub fn check_update(target: Target, done: String) {
@@ -453,6 +507,23 @@ mod tests {
         let text = read_tail(input.as_slice());
         assert!(text.len() <= STDERR_KEEP);
         assert_eq!(last_line(&text), "последняя строка");
+    }
+
+    #[test]
+    fn the_outcome_of_moving_is_told_in_words() {
+        use vpnsplit_core::Moved;
+        let text = moved_text("Telegram", &Moved { moved: 3, skipped: 1, failed: 0 });
+        assert_eq!(
+            text,
+            "Telegram: оборвано соединений 3, приложение переподключится через VPN (ещё 1 не тронуто: \
+             закрылись или уже не прямые)"
+        );
+        let none = moved_text("Telegram", &Moved { moved: 0, skipped: 2, failed: 0 });
+        assert!(none.contains("уже не прямые") && !none.contains("ещё"), "{none}");
+        let failed = moved_text("Telegram", &Moved { moved: 1, skipped: 0, failed: 2 });
+        assert!(failed.ends_with("через VPN; оборвать не удалось 2"), "{failed}");
+        let refused = moved_text("Telegram", &Moved { moved: 0, skipped: 0, failed: 2 });
+        assert_eq!(refused, "Telegram: оборвать не удалось 2");
     }
 
     #[test]

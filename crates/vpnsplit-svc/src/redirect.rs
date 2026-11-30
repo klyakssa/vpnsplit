@@ -31,7 +31,17 @@
 //! молчаливый выход через домашний интернет. Это та же мысль, что в
 //! kill-switch пути A, только здесь она достаётся даром — пакет и так у
 //! нас в руках, достаточно его не возвращать.
+//!
+//! Исключение выбирает человек: у правила снят выбор «блокировать, если не
+//! через VPN» (`AppRule::block_outside`). Тогда **новые** соединения и
+//! UDP такого приложения без VPN уходят как есть, напрямую. Потоки, уже
+//! уведённые в туннель, выбрасываются по-прежнему: открыты они с адреса
+//! туннеля, домашним адресом их не продолжить, а выпустить их пакеты домой
+//! — та самая утечка, о которой ниже (`network_changed`). Когда VPN
+//! возвращается, служба находит прямые соединения таких приложений
+//! (`direct`), и окно предлагает перевести их в VPN.
 
+use crate::direct;
 use crate::flows;
 use crate::store::Store;
 use std::net::Ipv4Addr;
@@ -569,6 +579,9 @@ pub struct Stats {
     /// Начал соединений от процессов под присмотром, ушедших не с
     /// домашнего адреса. Их мы не трогаем: подменять нечего.
     pub ours_other_source: usize,
+    /// Пакетов наших приложений, выпущенных напрямую, пока вести их было
+    /// некуда: так велит правило со снятым «блокировать, если не через VPN».
+    pub bypassed: usize,
 }
 
 /// Что процесс (или все процессы правила) делал в сети — и что из этого
@@ -598,6 +611,9 @@ pub struct Traffic {
     /// (правило добавили при открытом приложении). В счёт правила не идут
     /// и утечкой не считаются, но живут дальше мимо туннеля.
     pub before: u64,
+    /// Соединений, отпущенных напрямую, пока VPN правила не было, — по
+    /// выбору человека (`AppRule::block_outside`). Не утечка: так велено.
+    pub bypass: u64,
     /// Соединений по IPv6. Путь B их не ведёт вовсе; на машине, где IPv6
     /// маршрутизируется, каждое такое — мимо туннеля.
     pub v6: u64,
@@ -613,6 +629,7 @@ impl Traffic {
         self.led += other.led;
         self.past += other.past;
         self.before += other.before;
+        self.bypass += other.bypass;
         self.v6 += other.v6;
         self.local += other.local;
         self.udp += other.udp;
@@ -636,21 +653,29 @@ impl Traffic {
     /// Куда чужая программа отправит соединение дальше, отсюда не видно:
     /// за эти соединения служба не ручается, она лишь знает, что с
     /// домашнего адреса пакет самого приложения не уходил.
+    ///
+    /// Отпущенные напрямую по выбору правила (`bypass`) сюда не входят: их
+    /// начало служба видела и выпустила сама.
     pub fn unseen(&self) -> u64 {
-        self.connects.saturating_sub(self.led).saturating_sub(self.past)
+        self.counts().unseen()
     }
 
     /// Одной строкой, для журнала — теми же словами, что и в `status`.
     pub fn describe(&self) -> String {
-        vpnsplit_core::describe_traffic(
-            self.connects,
-            self.led,
-            self.past,
-            self.before,
-            self.v6,
-            self.local,
-            self.udp,
-        )
+        vpnsplit_core::describe_counts(&self.counts())
+    }
+
+    fn counts(&self) -> vpnsplit_core::Counts {
+        vpnsplit_core::Counts {
+            connects: self.connects,
+            led: self.led,
+            past: self.past,
+            before: self.before,
+            bypass: self.bypass,
+            v6: self.v6,
+            local: self.local,
+            udp: self.udp,
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -694,6 +719,9 @@ struct UdpPort {
     checked: Instant,
     /// Когда с порта последний раз уходил пакет наружу.
     used: Instant,
+    /// Можно ли пакетам порта без VPN напрямую (`port_goes_direct`).
+    /// `None` — не решали. Стирается вместе с `ours` и при смене выбора.
+    direct: Option<bool>,
 }
 
 /// Запрос имени, уведённый в туннель: кому он был адресован, кому ушёл на
@@ -855,6 +883,21 @@ pub struct Engine {
     /// принадлежность. Проверка стоит обращения к таблице ядра, а нужна
     /// для диагностики, не для работы, — поэтому у неё есть предел.
     other_source_budget: std::sync::atomic::AtomicUsize,
+    /// Правила, которым без VPN можно напрямую (`Policy::direct_when_down`).
+    /// Спрашивается только тогда, когда вести пакет некуда, — не на каждый
+    /// пакет. Замок берётся сам по себе или под `inner`, никогда — перед ним.
+    open: Mutex<std::collections::HashSet<String>>,
+    /// Есть ли такие правила вообще. Без VPN каждый отклонённый пакет
+    /// спрашивает, не напрямую ли ему, — и в обычном случае (выбора никто не
+    /// снимал) ответ должен стоить одно чтение, а не два замка.
+    any_open: AtomicBool,
+    /// Правила, у которых VPN сейчас поднят. По перемене видно, что VPN
+    /// правила поднялся, — тогда ищутся его прямые соединения. Замок берётся
+    /// сам по себе.
+    up: Mutex<std::collections::HashSet<String>>,
+    /// Прямые соединения, найденные у правил (см. `direct`). Замок берётся
+    /// сам по себе или под `inner`, никогда — перед ним.
+    direct: Mutex<direct::Ledger>,
 }
 
 /// Сколько начал соединений не с домашнего адреса проверять за жизнь
@@ -985,8 +1028,15 @@ impl Engine {
             generation: Mutex::new(0),
             generation_changed: Condvar::new(),
             other_source_budget: std::sync::atomic::AtomicUsize::new(OTHER_SOURCE_CHECKS),
+            open: Mutex::new(std::collections::HashSet::new()),
+            any_open: AtomicBool::new(false),
+            up: Mutex::new(std::collections::HashSet::new()),
+            direct: Mutex::new(direct::Ledger::default()),
         });
         let (seeded, _) = engine.reseed();
+        // Что поднято сейчас — точка отсчёта: поднятым «только что» считается
+        // то, что поднимется после неё.
+        *engine.up.lock().unwrap_or_else(|e| e.into_inner()) = engine.lanes_up();
         engine.store.log(&format!(
             "путь B: цель — {}; уже запущено подходящих процессов {seeded}; {}",
             engine.watch.lock().unwrap_or_else(|e| e.into_inner()).describe(),
@@ -1008,6 +1058,13 @@ impl Engine {
         // страшны: он сам знает, что у него уже записано.
         self.learned.lock().unwrap_or_else(|e| e.into_inner()).1.clear();
         let (members, dropped) = self.reseed();
+        // Правило, добавленное при поднятом VPN, не «поднялось» — его VPN
+        // просто уже был. Переводить при этом ничего не предлагается: таких
+        // поводов у владельца два (старт службы и возвращение VPN), и
+        // добавление правила среди них нет.
+        *self.up.lock().unwrap_or_else(|e| e.into_inner()) = self.lanes_up();
+        let keys = self.watch.lock().unwrap_or_else(|e| e.into_inner()).rule_keys();
+        self.direct.lock().unwrap_or_else(|e| e.into_inner()).keep_rules(|rule| keys.contains(rule));
         self.store
             .log(&format!("путь B: цель теперь — {name}; подходящих процессов {members}"));
         if dropped > 0 {
@@ -1045,7 +1102,7 @@ impl Engine {
             } else {
                 0
             };
-            format!(
+            let mut line = format!(
                 "ожиданий запуска {} (в среднем {average} мкс, худшее {} мкс, не дождались {}, \
                  оказались нашими {}); пакетов переписано наружу {}, обратно {}; начал \
                  соединений без хозяина {}, своих не с домашнего адреса {}",
@@ -1057,7 +1114,14 @@ impl Engine {
                 stats.in_rewritten,
                 stats.syn_no_owner,
                 stats.ours_other_source
-            )
+            );
+            if stats.bypassed > 0 {
+                line.push_str(&format!(
+                    "; пакетов напрямую без VPN по выбору правил {}",
+                    stats.bypassed
+                ));
+            }
+            line
         };
         let names = {
             let stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -1117,6 +1181,7 @@ impl Engine {
         // следующем пакете.
         for port in self.udp_ports.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
             port.ours = None;
+            port.direct = None;
         }
         self.announce();
         self.learn_members();
@@ -1506,6 +1571,13 @@ impl Engine {
                     engine.place().describe()
                 ));
                 engine.rebuild();
+                // Для приложений, которым без VPN можно напрямую, проверка —
+                // то же падение VPN: их новые соединения ушли домой. Конец её
+                // — то же возвращение, и прямые соединения ищутся так же.
+                // Так выбор «без VPN — напрямую» можно проверить, не опуская
+                // VPN, по которому идёт работа.
+                let rules: Vec<String> = engine.lanes_up().into_iter().collect();
+                engine.note_direct(&rules, "проверка без туннеля кончилась");
             })
             .map_err(|e| format!("не удалось завести поток проверки: {e}"))?;
         Ok(())
@@ -1545,8 +1617,314 @@ impl Engine {
         // в `Idle` перехватывать нечего, и платить за него не надо.
         self.rebuild();
         // Ручка ответов UDP названа по адресу туннеля — он мог смениться.
-        if self.live.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if live {
             self.refresh_udp_in();
+        }
+        // У каких правил VPN только что поднялся: у их приложений могут быть
+        // соединения, открытые напрямую, пока VPN не было. Пока перехват не
+        // начат (движок только собирается), это не возвращение VPN, а первый
+        // взгляд: точка отсчёта сдвигается молча.
+        let came = {
+            let now = self.lanes_up();
+            let mut known = self.up.lock().unwrap_or_else(|e| e.into_inner());
+            let came: Vec<String> = now.difference(&known).cloned().collect();
+            *known = now;
+            came
+        };
+        if live && !came.is_empty() {
+            self.note_direct(&came, "VPN поднялся");
+        }
+    }
+
+    /// Правила, которым без VPN разрешено напрямую. Зовёт служба при каждой
+    /// правке списка.
+    pub fn set_open(&self, rules: Vec<String>) {
+        let fresh: std::collections::HashSet<String> = rules.into_iter().collect();
+        let changed = {
+            let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *open != fresh;
+            *open = fresh.clone();
+            self.any_open.store(!open.is_empty(), Ordering::Release);
+            changed
+        };
+        if changed {
+            // Решения портов UDP принимались по прежнему выбору.
+            for port in self.udp_ports.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
+                port.direct = None;
+            }
+            let mut names: Vec<String> = fresh.into_iter().collect();
+            names.sort();
+            self.store.log(&if names.is_empty() {
+                "путь B: без VPN соединения всех приложений отклоняются".to_owned()
+            } else {
+                format!("путь B: без VPN напрямую ходят {}; остальные отклоняются", names.join(", "))
+            });
+        }
+    }
+
+    /// Можно ли процессу без VPN напрямую: его правило так выбрано. Зовётся
+    /// только когда вести некуда. Выбора никто не снимал — ответ без замков.
+    fn goes_direct(&self, pid: u32) -> bool {
+        if !self.any_open.load(Ordering::Acquire) {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .family
+            .rule_of(pid)
+            .is_some_and(|rule| self.open.lock().unwrap_or_else(|e| e.into_inner()).contains(rule))
+    }
+
+    /// То же для хозяина порта UDP — с памятью на порт: без VPN такой вопрос
+    /// приходит на каждый пакет, а ответ у порта не меняется, пока не
+    /// сменились его хозяин, родословная или выбор (тогда память стирается).
+    fn port_goes_direct(&self, local_port: u16) -> bool {
+        if !self.any_open.load(Ordering::Acquire) {
+            return false;
+        }
+        let known = self
+            .udp_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&local_port)
+            .map(|port| (port.pid, port.direct));
+        let Some((pid, decided)) = known else { return false };
+        if let Some(direct) = decided {
+            return direct;
+        }
+        let direct = self.goes_direct(pid);
+        // Записывается, только если порт всё ещё того же хозяина: пока
+        // решали, его мог занять другой процесс.
+        if let Some(port) = self.udp_ports.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&local_port) {
+            if port.pid == pid {
+                port.direct = Some(direct);
+            }
+        }
+        direct
+    }
+
+    /// Правила, у которых VPN поднят прямо сейчас. Настоящее положение, а не
+    /// проверка отказа: та — понарошку.
+    fn lanes_up(&self) -> std::collections::HashSet<String> {
+        let up = self.place.lock().unwrap_or_else(|e| e.into_inner()).tunnel().is_some();
+        if !up {
+            return std::collections::HashSet::new();
+        }
+        let rules = self.watch.lock().unwrap_or_else(|e| e.into_inner()).rule_keys();
+        let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        rules.into_iter().filter(|rule| lanes.tunnel(Some(rule)).is_some()).collect()
+    }
+
+    /// Служба стартовала, а приложения из списка уже работали (загрузка
+    /// Windows, обновление службы): у них могут быть соединения мимо VPN —
+    /// открытые до службы или уведённые прежним её экземпляром, чья таблица
+    /// потоков ушла вместе с ним. Зовёт служба один раз, когда первый после
+    /// старта движок поднят. Правила, чей VPN ещё не поднят, — позже, когда
+    /// поднимется (`network_changed`).
+    pub fn offer_at_start(&self) {
+        let rules: Vec<String> = self.lanes_up().into_iter().collect();
+        self.note_direct(&rules, "служба запущена при работающем приложении");
+    }
+
+    /// Прямые соединения процессов этих правил — по таблице `rows`, если
+    /// домашний адрес `home`.
+    fn select_direct(&self, rows: &[tcptable::Connection], home: Ipv4Addr, rules: &[String]) -> Vec<direct::Direct> {
+        let tunnels = self.lanes.lock().unwrap_or_else(|e| e.into_inner()).tunnels().to_vec();
+        // Время создания — только из родословной. Не знает она его — так и
+        // остаётся: такое соединение не рвётся (см. `direct::Direct::born`).
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        direct::select(
+            rows,
+            home,
+            &tunnels,
+            |pid| inner.family.rule_of(pid).map(|rule| (rule.to_owned(), inner.family.born(pid))),
+            |rule| rules.iter().any(|wanted| wanted == rule),
+            |key| inner.table.contains(key),
+        )
+    }
+
+    /// Найти прямые соединения правил и записать находку. Новая находка —
+    /// повод окну спросить человека, и окну об этом говорится (`nudge`).
+    fn note_direct(&self, rules: &[String], why: &str) {
+        if rules.is_empty() {
+            return;
+        }
+        let home = {
+            let place = self.place.lock().unwrap_or_else(|e| e.into_inner());
+            match *place {
+                Place::Rewrite { home, .. } => home.source,
+                _ => return,
+            }
+        };
+        let rows = match tcptable::connections() {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.store.log(&format!(
+                    "путь B: {why}, но таблица TCP не прочиталась ({e}) — прямые соединения не \
+                     найдены, перевести их окно не предложит"
+                ));
+                return;
+            }
+        };
+        let found = self.select_direct(&rows, home, rules);
+        let changed = self.direct.lock().unwrap_or_else(|e| e.into_inner()).record(rules, found, now_ms());
+        for (rule, count) in &changed {
+            self.store.log(&format!(
+                "путь B: {why}: у правила {rule} соединений мимо VPN {count} — окно предложит \
+                 перевести их в VPN (или vpnsplit-svc move)"
+            ));
+        }
+        if !changed.is_empty() {
+            self.nudge();
+        }
+    }
+
+    /// Сказать окну, что пора спросить состояние. Новых событий в протоколе
+    /// нет и не будет: окно прежней версии, получив событие, которого не
+    /// знает, рвёт подписку. Поэтому повторяется последнее известное «под
+    /// какими правилами кто-то есть» — окно любой версии его знает, прежнее
+    /// ничего не меняет (оно то же), а новое по нему спрашивает состояние и
+    /// видит находку.
+    fn nudge(&self) {
+        let Some(listener) = &self.listener else { return };
+        // Под тем же замком, что и обычное сообщение: два сообщения не
+        // разойдутся в обратном порядке.
+        let announced = self.announced.lock().unwrap_or_else(|e| e.into_inner());
+        listener(&announced);
+    }
+
+    /// Находки для `status`: закрывшиеся соединения и ставшие уведёнными
+    /// выбрасываются здесь, по свежей таблице, — по вопросу, а не по
+    /// пакетам. Таблица не прочиталась — отдаётся что есть.
+    ///
+    /// Отметка берётся до чтения таблицы: находка, легшая после него, по
+    /// этой таблице не судится (`direct::Ledger::stamp`).
+    pub fn direct_summary(&self) -> Vec<(String, u32, u64)> {
+        let read_at = {
+            let ledger = self.direct.lock().unwrap_or_else(|e| e.into_inner());
+            if ledger.is_empty() {
+                return Vec::new();
+            }
+            ledger.stamp()
+        };
+        if let Ok(rows) = tcptable::connections() {
+            let alive = direct::alive(&rows);
+            // Под `inner` — ради таблицы уведённых; замок находок — под ним.
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.direct
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prune(&alive, |key| inner.table.contains(key), read_at);
+        }
+        self.direct.lock().unwrap_or_else(|e| e.into_inner()).summary()
+    }
+
+    /// Перевести прямые соединения правила в VPN: оборвать их, чтобы
+    /// приложение соединилось заново — уже через VPN.
+    ///
+    /// Рвётся только то, что и сейчас, по свежей таблице, прямое, у процесса
+    /// под этим правилом, и чей хозяин — тот же процесс, что при находке
+    /// (номер и время создания). Без находки (команда из консоли, когда
+    /// повода искать не было) находкой служит свежий отбор.
+    ///
+    /// UDP рвать нечего и незачем: перехват переписывает порты членов
+    /// семьи в туннель с первого пакета, как только у правила есть VPN, — и
+    /// порты, открытые до службы или до правила, тоже: хозяин порта
+    /// узнаётся по таблице сокетов, а решение «наш ли» после правки списка
+    /// принимается заново (`reseed`). Здесь решения о портах процессов
+    /// правила стираются ещё раз, чтобы с этого мига всё их UDP решалось по
+    /// нынешней родословной. QUIC при смене адреса переезжает или
+    /// переподключается сам.
+    pub fn move_to_tunnel(&self, rule: &str) -> Result<vpnsplit_core::Moved, String> {
+        let known = self.watch.lock().unwrap_or_else(|e| e.into_inner()).rule_keys().contains(rule);
+        if !known {
+            return Err("это приложение не ведётся перехватом (путь B) — переводить нечего".to_owned());
+        }
+        let home = match *self.place.lock().unwrap_or_else(|e| e.into_inner()) {
+            Place::Rewrite { home, .. } => home.source,
+            Place::Blocked { .. } => {
+                return Err("VPN сейчас нет — переводить некуда; соединения остаются как есть".to_owned())
+            }
+            Place::Idle => {
+                return Err(
+                    "подменять нечего: система и так ходит через туннель (или наружу нет маршрута)"
+                        .to_owned(),
+                )
+            }
+        };
+        if self.lanes.lock().unwrap_or_else(|e| e.into_inner()).tunnel(Some(rule)).is_none() {
+            return Err(
+                "VPN этого приложения сейчас не поднят — переводить некуда; соединения остаются как есть"
+                    .to_owned(),
+            );
+        }
+        let read_at = self.direct.lock().unwrap_or_else(|e| e.into_inner()).stamp();
+        let rows = tcptable::connections().map_err(|e| format!("таблица TCP не прочиталась: {e}"))?;
+        let fresh = self.select_direct(&rows, home, &[rule.to_owned()]);
+        let wanted = self
+            .direct
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .found(rule)
+            .map(|found| found.connections.clone())
+            .unwrap_or_else(|| fresh.clone());
+        let (doomed, skipped) = direct::to_kill(&wanted, &fresh, proc::created);
+        let mut outcome = vpnsplit_core::Moved { moved: 0, skipped, failed: 0 };
+        let mut killed = Vec::new();
+        for direct in &doomed {
+            match tcptable::kill(&direct.connection) {
+                Ok(()) => {
+                    outcome.moved += 1;
+                    killed.push(direct.connection);
+                }
+                Err(e) => {
+                    outcome.failed += 1;
+                    if outcome.failed <= 3 {
+                        let c = &direct.connection;
+                        self.store.log(&format!(
+                            "путь B: соединение {}:{} → {}:{} процесса {} оборвать не удалось — {e}",
+                            c.local, c.local_port, c.remote, c.remote_port, c.pid
+                        ));
+                    }
+                }
+            }
+        }
+        self.forget_udp_of(rule);
+        // В находке остаётся только то, что и сейчас прямое и не оборвано:
+        // не вышедшее остаётся видно в `status`. Соединения сравниваются по
+        // четвёрке и хозяину: состояние в строке таблицы между находкой и
+        // переводом могло смениться. Находку, легшую после чтения таблицы,
+        // не трогаем — по этой таблице её не судить.
+        let same = direct::Ledger::same_connection;
+        self.direct.lock().unwrap_or_else(|e| e.into_inner()).retain_of(
+            rule,
+            |direct| {
+                !killed.iter().any(|gone| same(gone, &direct.connection))
+                    && fresh.iter().any(|now| same(&now.connection, &direct.connection))
+            },
+            read_at,
+        );
+        self.store.log(&format!(
+            "путь B: перевод в VPN соединений правила {rule}: оборвано {}, пропущено {} (закрылись, \
+             перестали быть прямыми или процесс уже не тот), не оборвались {}",
+            outcome.moved, outcome.skipped, outcome.failed
+        ));
+        Ok(outcome)
+    }
+
+    /// Стереть решения «наш ли порт UDP» у процессов правила: следующий же
+    /// пакет решит заново, по нынешней родословной.
+    fn forget_udp_of(&self, rule: &str) {
+        let members: std::collections::HashSet<u32> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.family.members().filter(|(_, of)| *of == rule).map(|(pid, _)| pid).collect()
+        };
+        for port in self.udp_ports.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
+            if members.contains(&port.pid) {
+                port.ours = None;
+                port.direct = None;
+            }
         }
     }
 
@@ -2779,6 +3157,30 @@ impl Engine {
                                         }
                                     }
                                 }
+                                // Туннеля нет, а правило велит без VPN идти
+                                // напрямую: начало уходит как есть. Поток в
+                                // таблицу не заносится — он домашний, и
+                                // переписывать его не нужно ни сейчас, ни
+                                // когда VPN вернётся (тогда его можно будет
+                                // перевести — см. `move_to_tunnel`).
+                                None if self.goes_direct(pid) => {
+                                    if !inside {
+                                        self.note_bypass(pid, &key);
+                                    }
+                                    let count = {
+                                        let mut stats =
+                                            self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                                        stats.bypassed += 1;
+                                        stats.bypassed
+                                    };
+                                    if count <= 8 {
+                                        self.store.log(&format!(
+                                            "путь B: VPN нет — выпускаю напрямую, как выбрано у \
+                                             правила: {}:{} → {}:{}, процесс {pid}",
+                                            home.source, local_port, key.remote, remote_port
+                                        ));
+                                    }
+                                }
                                 // Туннеля нет. Поток в таблицу не заносим и
                                 // фильтр не трогаем: повторные попытки
                                 // придут сюда же и будут отклонены так же.
@@ -2925,6 +3327,23 @@ impl Engine {
             recent.push_back(*key);
         }
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).entry(pid).or_default().past += 1;
+    }
+
+    /// Начало соединения выпущено напрямую по выбору правила: записать за
+    /// хозяином. Повтор того же начала — не второе соединение (та же память,
+    /// что у `note_passed`).
+    fn note_bypass(&self, pid: u32, key: &flows::Key) {
+        {
+            let mut recent = self.passed_recent.lock().unwrap_or_else(|e| e.into_inner());
+            if recent.contains(key) {
+                return;
+            }
+            if recent.len() >= PASSED_MEMORY {
+                recent.pop_front();
+            }
+            recent.push_back(*key);
+        }
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).entry(pid).or_default().bypass += 1;
     }
 
     /// Начало соединения ушло не с домашнего адреса. Подменять здесь
@@ -3440,7 +3859,7 @@ impl Engine {
                 _ => {
                     ports.insert(
                         socket.local_port,
-                        UdpPort { pid: socket.process_id, ours: None, checked: now, used: now },
+                        UdpPort { pid: socket.process_id, ours: None, checked: now, used: now, direct: None },
                     );
                 }
             }
@@ -3575,7 +3994,7 @@ impl Engine {
         let fresh = {
             let mut ports = self.udp_ports.lock().unwrap_or_else(|e| e.into_inner());
             let fresh = !matches!(ports.get(&local_port), Some(port) if port.ours == Some(ours) && port.pid == pid);
-            ports.insert(local_port, UdpPort { pid, ours: Some(ours), checked: now, used: now });
+            ports.insert(local_port, UdpPort { pid, ours: Some(ours), checked: now, used: now, direct: None });
             fresh
         };
         if ours && fresh {
@@ -3615,6 +4034,13 @@ impl Engine {
                                 Some(tunnel) => {
                                     header.set_source(tunnel);
                                     rewritten = true;
+                                }
+                                // Туннеля нет, но правило велит без VPN
+                                // напрямую: пакет уходит как есть. Порт при
+                                // этом остаётся нашим — когда VPN вернётся,
+                                // следующий же пакет уйдёт в туннель.
+                                None if self.port_goes_direct(local_port) => {
+                                    self.stats.lock().unwrap_or_else(|e| e.into_inner()).bypassed += 1;
                                 }
                                 // Туннеля нет: пакет не возвращаем.
                                 None => discard = true,
@@ -3787,6 +4213,14 @@ impl Engine {
     }
 }
 
+/// Сейчас, в миллисекундах от 1970 года: номер находки прямых соединений.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Строка для журнала и для консоли.
 pub fn describe(stats: &Stats) -> String {
     let average = if stats.rebuilds > 0 {
@@ -3802,7 +4236,8 @@ pub fn describe(stats: &Stats) -> String {
     let waits = format!(
         "; ожиданий запуска {} (в среднем {wait} мкс, худшее {} мкс; не дождались {}, \
          оказались нашими {}); начал соединений без хозяина {} (нашёлся со второй попытки \
-         у {}); своих не с домашнего адреса {}; таблица ядра не прочиталась {}",
+         у {}); своих не с домашнего адреса {}; таблица ядра не прочиталась {}; напрямую без VPN по \
+         выбору правил {}",
         stats.start_waits,
         stats.start_wait_worst,
         stats.start_waits_empty,
@@ -3810,7 +4245,8 @@ pub fn describe(stats: &Stats) -> String {
         stats.syn_no_owner,
         stats.syn_owner_late,
         stats.ours_other_source,
-        stats.table_unread
+        stats.table_unread,
+        stats.bypassed
     );
     let line = format!(
         "начал соединений видено {} (из них подсунутых {}), решений {}, \
@@ -3920,7 +4356,7 @@ mod tests {
         note(&mut traffic, IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111)));
         assert_eq!(
             traffic,
-            Traffic { connects: 2, led: 0, past: 0, before: 0, v6: 1, local: 2, udp: 0 }
+            Traffic { connects: 2, led: 0, past: 0, before: 0, bypass: 0, v6: 1, local: 2, udp: 0 }
         );
     }
 
@@ -4047,6 +4483,11 @@ mod tests {
         let mixed = Traffic { connects: 12, led: 1, past: 2, ..Traffic::default() };
         assert_eq!((mixed.past, mixed.unseen()), (2, 9));
         assert_eq!(Traffic { connects: 1, past: 3, ..Traffic::default() }.unseen(), 0);
+        // Выпущенное напрямую по выбору правила служба видела — это не «не
+        // дошло».
+        let chosen = Traffic { connects: 4, led: 1, bypass: 3, ..Traffic::default() };
+        assert_eq!((chosen.unseen(), chosen.past), (0, 0));
+        assert!(chosen.describe().contains("напрямую без VPN (так выбрано) 3"), "{}", chosen.describe());
         // Сложение по процессам правила.
         let mut total = quiet;
         total.add(&leaking);

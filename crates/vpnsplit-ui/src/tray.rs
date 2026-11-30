@@ -6,8 +6,8 @@ use crate::icon::{self, Dot};
 use crate::win::wide;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics,
@@ -60,6 +60,29 @@ impl Tray {
             unsafe { DestroyIcon(self.icon) };
         }
         self.icon = fresh;
+    }
+
+    /// Всплывающее уведомление у значка — когда окно спрятано, а сказать
+    /// надо сейчас. Щелчок по нему открывает окно (`NIN_BALLOONUSERCLICK`
+    /// приходит тем же сообщением, что и щелчки по значку). Значка нет —
+    /// и уведомлению не к чему крепиться: молча ничего.
+    pub fn balloon(&mut self, title: &str, text: &str) {
+        if !self.added {
+            return;
+        }
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = self.hwnd;
+        data.uID = ICON_ID;
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        let title = wide(title);
+        let take = fit(&title, data.szInfoTitle.len());
+        data.szInfoTitle[..take].copy_from_slice(&title[..take]);
+        let text = wide(text);
+        let take = fit(&text, data.szInfo.len());
+        data.szInfo[..take].copy_from_slice(&text[..take]);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
     /// Проводник перезапустился: значка в трее больше нет, хотя мы его не

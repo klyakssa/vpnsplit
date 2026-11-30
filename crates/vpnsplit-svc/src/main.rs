@@ -1,6 +1,7 @@
 //! vpnsplit-svc — служба раздельного туннелирования и её консольный клиент.
 
 mod daemon;
+mod direct;
 mod dnsprobe;
 mod flows;
 mod flushprobe;
@@ -37,6 +38,8 @@ fn main() -> ExitCode {
         "add" => edit_policy(args.get(1), true, false),
         "addb" => edit_policy(args.get(1), true, true),
         "remove" => edit_policy(args.get(1), false, false),
+        "move" => move_to_tunnel(args.get(1)),
+        "block" => set_block(args.get(1), args.get(2)),
         "vpn" => own_vpn(args.get(1), args.get(2), args.get(3)),
         // Проверить сейчас может только служба: ставит обновление она.
         "update" if args.get(1).map(String::as_str) == Some("now") => {
@@ -114,6 +117,13 @@ fn print_help() {
     println!("  addb ЦЕЛЬ        добавить приложение и всех его потомков (путь B,");
     println!("                   лончер не нужен). ЦЕЛЬ — путь к .exe или имя пакета");
     println!("  remove ЦЕЛЬ      убрать приложение");
+    println!("  block ЦЕЛЬ off   без VPN приложение ходит напрямую, а не блокируется (путь B);");
+    println!("                   block ЦЕЛЬ on — снова блокировать, как по умолчанию");
+    println!("  move ЦЕЛЬ        перевести в VPN соединения приложения, которые идут мимо него");
+    println!("                   (открыты, пока VPN не было или служба не работала): служба их");
+    println!("                   оборвёт, и приложение переподключится уже через VPN. Сколько");
+    println!("                   их сейчас — в status, строка «мимо VPN». ЦЕЛЬ — как в списке");
+    println!("                   (путь к .exe, имя файла или имя пакета)");
     println!("  vpn ФАЙЛ [ИМЯ]   своё подключение: служба сама держит туннель OpenVPN по");
     println!("                   этому .ovpn, пока оно нужно приложениям из списка. Подключений");
     println!("                   может быть несколько; без имени берётся имя файла");
@@ -174,6 +184,12 @@ fn describe(tunnel: &TunnelState) -> String {
 }
 
 fn status() -> Result<(), String> {
+    // Список — ради пометки «без VPN — напрямую»: в состоянии выбора нет.
+    // Не ответил — пометок не будет, остальное покажем.
+    let policy = match ask(&Request::GetPolicy) {
+        Ok(Response::Policy(policy)) => Some(policy),
+        _ => None,
+    };
     match ask(&Request::GetStatus)? {
         Response::Status(s) => {
             println!("туннель:   {}", describe(&s.tunnel));
@@ -192,12 +208,28 @@ fn status() -> Result<(), String> {
                     // соединений процессы правила открыли и сколько из них
                     // увели. Расхождение — соединения мимо службы.
                     for rule in &s.traffic {
+                        let open = policy.as_ref().is_some_and(|policy| {
+                            policy.rules.iter().any(|r| {
+                                r.target.key() == rule.target.key()
+                                    && r.routing == vpnsplit_core::Routing::Tunnel
+                                    && !r.blocks_outside()
+                            })
+                        });
                         println!(
-                            "           {}: процессов с сетью {}, {}",
+                            "           {}{}: процессов с сетью {}, {}",
                             rule.target.display_name(),
+                            if open { " (без VPN — напрямую)" } else { "" },
                             rule.processes,
                             rule.describe()
                         );
+                        if rule.direct > 0 {
+                            println!(
+                                "             мимо VPN {} — открыты, пока VPN не было или служба не \
+                                 работала; перевести: vpnsplit-svc move {}",
+                                rule.direct,
+                                quoted(&target_text(&rule.target))
+                            );
+                        }
                     }
                     // Пояснение — один раз и только когда есть к чему:
                     // без него «не дошло» читается то как утечка, то как
@@ -623,13 +655,19 @@ fn show_policy() -> Result<(), String> {
             }
             for rule in &p.rules {
                 println!(
-                    "{:?}  {:<8}  {}{}",
+                    "{:?}  {:<8}  {}{}{}",
                     rule.routing,
                     rule.mechanism().short(),
                     rule.target.display_name(),
                     match &rule.vpn {
                         Some(name) => format!("  → «{name}»"),
                         None => String::new(),
+                    },
+                    // Правилу «напрямую» выбирать нечего: оно и так мимо VPN.
+                    if rule.routing == vpnsplit_core::Routing::Tunnel && !rule.blocks_outside() {
+                        "  (без VPN — напрямую)"
+                    } else {
+                        ""
                     }
                 );
             }
@@ -941,6 +979,141 @@ fn reroute(target: Option<&String>, seconds: Option<&String>) -> Result<(), Stri
             Ok(())
         }
         Response::Error(e) => Err(e),
+        other => Err(format!("неожиданный ответ: {other:?}")),
+    }
+}
+
+/// Как назвать цель в командной строке: путь или имя пакета целиком.
+fn target_text(target: &AppTarget) -> String {
+    match target {
+        AppTarget::Executable(path) => path.display().to_string(),
+        AppTarget::Package(family) => family.clone(),
+    }
+}
+
+/// В кавычках, если в строке пробел: путь из `Program Files` иначе
+/// развалился бы на два слова.
+fn quoted(text: &str) -> String {
+    if text.contains(' ') {
+        format!("\"{text}\"")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Правило списка, о котором говорит человек: точная цель (путь или
+/// пакет) или, если такой нет, имя файла — когда оно в списке одно.
+fn find_rule<'a>(policy: &'a vpnsplit_core::Policy, what: &str) -> Result<&'a AppRule, String> {
+    let key = target_from(what).key();
+    if let Some(rule) = policy.rules.iter().find(|rule| rule.target.key() == key) {
+        return Ok(rule);
+    }
+    let named: Vec<&AppRule> = policy
+        .rules
+        .iter()
+        .filter(|rule| rule.target.display_name().to_lowercase() == what.to_lowercase())
+        .collect();
+    match named.as_slice() {
+        [one] => Ok(one),
+        [] => Err(format!("«{what}» в списке нет (список: vpnsplit-svc policy)")),
+        _ => Err(format!("«{what}» в списке не одно — укажи полный путь")),
+    }
+}
+
+/// Отказ службы словами: старая служба новых команд не знает и отвечает
+/// ошибкой разбора — по ней человеку ничего не понятно.
+fn refusal(reason: String) -> String {
+    if reason.contains("unknown variant") {
+        "служба старее этой команды — обнови программу установщиком vpnsplit-setup.exe".to_owned()
+    } else {
+        reason
+    }
+}
+
+/// Перевести в VPN соединения приложения, которые идут мимо него.
+fn move_to_tunnel(what: Option<&String>) -> Result<(), String> {
+    let what = what.ok_or("нужно приложение из списка: путь к .exe, имя файла или имя пакета")?;
+    let policy = match ask(&Request::GetPolicy)? {
+        Response::Policy(p) => p,
+        other => return Err(format!("неожиданный ответ: {other:?}")),
+    };
+    let rule = find_rule(&policy, what)?;
+    let name = rule.target.display_name();
+    match ask(&Request::MoveToTunnel { rule: rule.target.clone() })? {
+        Response::Moved(outcome) => {
+            if outcome.moved + outcome.skipped + outcome.failed == 0 {
+                println!("{name}: соединений мимо VPN нет — переводить нечего");
+                return Ok(());
+            }
+            println!(
+                "{name}: оборвано соединений {} — приложение переподключится уже через VPN",
+                outcome.moved
+            );
+            if outcome.skipped > 0 {
+                println!(
+                    "  не тронуто {}: закрылись сами, перестали быть прямыми или процесс уже не тот",
+                    outcome.skipped
+                );
+            }
+            if outcome.failed > 0 {
+                println!("  оборвать не удалось {} — подробности в журнале службы", outcome.failed);
+            }
+            Ok(())
+        }
+        Response::Error(e) => Err(refusal(e)),
+        other => Err(format!("неожиданный ответ: {other:?}")),
+    }
+}
+
+/// «Блокировать, если не через VPN» у правила пути B: on — как по
+/// умолчанию, off — без VPN напрямую.
+fn set_block(what: Option<&String>, value: Option<&String>) -> Result<(), String> {
+    let what = what.ok_or("нужно приложение из списка и on или off")?;
+    let on = match value.map(String::as_str) {
+        Some("on") => true,
+        Some("off") => false,
+        _ => return Err("нужно on (блокировать без VPN) или off (без VPN — напрямую)".to_owned()),
+    };
+    let mut policy = match ask(&Request::GetPolicy)? {
+        Response::Policy(p) => p,
+        other => return Err(format!("неожиданный ответ: {other:?}")),
+    };
+    let key = find_rule(&policy, what)?.target.key();
+    // Старая служба поле не знает и выбросит при сохранении — тогда
+    // «выключено» было бы обещанием, которого никто не выполнит.
+    let known = matches!(ask(&Request::GetStatus)?, Response::Status(s) if s.per_rule_block);
+    if !known {
+        return Err("служба старее этой настройки — обнови программу установщиком vpnsplit-setup.exe".to_owned());
+    }
+    let Some(rule) = policy.rules.iter_mut().find(|rule| rule.target.key() == key) else {
+        return Err(format!("«{what}» в списке нет"));
+    };
+    if rule.routing != vpnsplit_core::Routing::Tunnel {
+        return Err(format!(
+            "{} и так идёт напрямую, мимо VPN: выбирать, что делать без VPN, ему нечего",
+            rule.target.display_name()
+        ));
+    }
+    if rule.mechanism() != vpnsplit_core::Mechanism::Divert {
+        return Err(format!(
+            "{} запускается через лончер (путь A): его сокеты привязаны к туннелю, и без VPN он \
+             всегда без сети. Выбор есть у приложений, которые ведёт перехват (addb)",
+            rule.target.display_name()
+        ));
+    }
+    rule.block_outside = on;
+    let name = rule.target.display_name();
+    match ask(&Request::SetPolicy(policy))? {
+        Response::Ok => {
+            if on {
+                println!("{name}: без VPN соединения отклоняются");
+            } else {
+                println!("{name}: без VPN ходит напрямую; когда VPN поднимется, его прямые");
+                println!("соединения можно перевести в VPN — окно спросит, или vpnsplit-svc move");
+            }
+            Ok(())
+        }
+        Response::Error(e) => Err(refusal(e)),
         other => Err(format!("неожиданный ответ: {other:?}")),
     }
 }

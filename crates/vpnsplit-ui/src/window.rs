@@ -34,21 +34,22 @@ use windows_sys::Win32::UI::Controls::{
     NMLVCUSTOMDRAW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, IsIconic, IsWindowVisible, MessageBoxW, PostQuitMessage, SendMessageW,
+    GetWindowRect, IsIconic, IsWindowVisible, MessageBoxW, PostMessageW, PostQuitMessage, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW,
     RegisterWindowMessageW, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
     SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, BS_PUSHBUTTON, CREATESTRUCTW,
     GWLP_USERDATA, HICON, HMENU, ICON_BIG, ICON_SMALL, IDNO, IDOK, IDYES, MB_ICONINFORMATION,
-    MB_ICONQUESTION, MB_OKCANCEL, MB_YESNOCANCEL, MF_CHECKED, MF_GRAYED, MF_MENUBARBREAK,
+    MB_ICONQUESTION, MB_OKCANCEL, MB_YESNO, MB_YESNOCANCEL, MF_CHECKED, MF_GRAYED, MF_MENUBARBREAK,
     MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MINMAXINFO, SM_CXICON,
+    MINMAXINFO, SIZE_MINIMIZED, SM_CXICON,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NCCREATE, WM_NOTIFY, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WS_CHILD,
+    WM_LBUTTONUP, WM_NCCREATE, WM_NOTIFY, WM_RBUTTONUP, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WS_CHILD,
     WS_TABSTOP, WS_VISIBLE,
 };
 
@@ -60,8 +61,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// длинный у всех и нужен реже.
 const COL_APP: i32 = 155;
 const COL_STATE: i32 = 215;
-/// В колонке «Куда» стоит имя подключения — под него и ширина.
-const COL_WHERE: i32 = 120;
+/// В колонке «Куда» стоит имя подключения — под него и ширина, — а у
+/// приложения, которому без VPN можно напрямую, ещё и об этом пометка.
+const COL_WHERE: i32 = 170;
 
 const IDC_LIST: u32 = 1001;
 const IDC_ADD: u32 = 1002;
@@ -118,6 +120,9 @@ const VPN_ITEM_FORGET: usize = 5;
 /// Строки меню кнопки «Куда…»: по умолчанию и по строке на подключение.
 const ID_LANE_DEFAULT: u32 = 4200;
 const ID_LANE_FIRST: u32 = 4201;
+/// Строка «Блокировать, если не через VPN» в том же меню — выше номеров
+/// подключений (их не больше `VPN_MENU_LIMIT`).
+const ID_LANE_BLOCK: u32 = 4300;
 /// Больше подключений в меню не показываем: столько не бывает, а номера
 /// строк не должны налезать друг на друга.
 const VPN_MENU_LIMIT: usize = 32;
@@ -279,6 +284,20 @@ pub struct App {
     /// время правило. Поэтому перед сохранением он берёт отсюда свежее
     /// (`catch_up_policy`). Общий с `Shell`: вложенный вызов `App` не видит.
     newest_policy: Rc<RefCell<Option<Policy>>>,
+    /// Соединения мимо VPN, как их назвала служба: правило, сколько и номер
+    /// находки (`RuleTraffic::direct`). Приходят в состоянии службы — новых
+    /// событий для них нет: окно прежней версии, получив событие, которого
+    /// не знает, рвало бы подписку.
+    direct: Vec<(AppTarget, u32, u64)>,
+    /// О какой находке у правила уже спросили (ключ правила → номер).
+    /// Ответ «нет» — тоже ответ: об этой находке больше не спрашиваем.
+    asked_moves: HashMap<String, u64>,
+    /// О какой находке уже всплывало уведомление у значка, пока окно было
+    /// спрятано: напоминать каждым ответом службы незачем.
+    ballooned: HashMap<String, u64>,
+    /// Служба знает выбор «блокировать, если не через VPN». Старая его при
+    /// сохранении выбросит — тогда галочка в меню серая.
+    per_rule_block: bool,
 }
 
 /// Окно и всё, что ему нужно, когда `App` занят.
@@ -306,6 +325,9 @@ pub struct Shell {
     repaint: Cell<bool>,
     taskbar: Cell<bool>,
     dpi: Cell<Option<u32>>,
+    /// Пора посмотреть, не спросить ли о переводе соединений в VPN
+    /// (`svc::WM_OFFER`), — пришло, пока `App` был занят.
+    offer: Cell<bool>,
     /// Окно уничтожено: отложенное уже некому показывать.
     gone: Cell<bool>,
     /// То же, что `App::newest_policy`.
@@ -347,6 +369,7 @@ impl Shell {
             repaint: Cell::new(false),
             taskbar: Cell::new(false),
             dpi: Cell::new(None),
+            offer: Cell::new(false),
             gone: Cell::new(false),
             newest_policy,
         })
@@ -401,6 +424,12 @@ impl Shell {
                     InvalidateRect(app.list, std::ptr::null(), 1);
                     InvalidateRect(app.hint, std::ptr::null(), 1);
                 }
+            }
+            if self.offer.replace(false) {
+                // Вопрос — модальное окно; что придёт за время ответа,
+                // разберётся на следующем круге.
+                app.offer_move();
+                continue;
             }
             self.look.set(app.look());
             let next = self.later.borrow_mut().pop_front();
@@ -471,6 +500,10 @@ impl App {
             pending: None,
             leaving: false,
             newest_policy: Rc::new(RefCell::new(None)),
+            direct: Vec::new(),
+            asked_moves: HashMap::new(),
+            ballooned: HashMap::new(),
+            per_rule_block: false,
         }
     }
 
@@ -877,22 +910,22 @@ impl App {
                 TunnelState::Down if !self.vpns.is_empty() => (
                     Dot::Down,
                     "Туннель не поднят".to_owned(),
-                    Some(
+                    Some(format!(
                         "Туннель поднимает сама служба — что с подключением, написано \
                          строкой выше. Пока туннеля нет, приложения из списка наружу не \
-                         ходят; локальная сеть им доступна."
-                            .to_owned(),
-                    ),
+                         ходят; локальная сеть им доступна.{}",
+                        self.direct_note()
+                    )),
                 ),
                 TunnelState::Down if self.killswitch => (
                     Dot::Down,
                     "Туннель не поднят".to_owned(),
-                    Some(
+                    Some(format!(
                         "Приложениям из списка сеть закрыта — так и задумано: пока \
                          туннеля нет, наружу они не пойдут. Локальная сеть им \
-                         доступна. Подключи VPN-клиент, и запреты снимутся сами."
-                            .to_owned(),
-                    ),
+                         доступна. Подключи VPN-клиент, и запреты снимутся сами.{}",
+                        self.direct_note()
+                    )),
                 ),
                 TunnelState::Down => (
                     Dot::Down,
@@ -990,6 +1023,18 @@ impl App {
         self.tray.show(dot, &tip);
         self.set_window_icon(dot);
         self.update_buttons();
+    }
+
+    /// Оговорка к «без туннеля приложения наружу не ходят» — отдельным
+    /// предложением: тем, кому выбрано «без VPN — напрямую», ходят. Пусто,
+    /// если таких нет.
+    fn direct_note(&self) -> &'static str {
+        if self.policy.direct_when_down().is_empty() {
+            ""
+        } else {
+            " Приложения, у которых снято «Блокировать, если не через VPN», без VPN ходят \
+             напрямую; когда VPN поднимется, окно предложит перевести их соединения в VPN."
+        }
     }
 
     fn set_window_icon(&mut self, dot: Dot) {
@@ -1762,6 +1807,7 @@ impl App {
         // означать уже другое.
         let target = rule.target.clone();
         let current = rule.vpn.clone();
+        let block = block_view(rule, self.per_rule_block);
         let names: Vec<String> =
             self.vpns.iter().take(VPN_MENU_LIMIT).map(|vpn| vpn.name.clone()).collect();
         let check = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -1797,6 +1843,18 @@ impl App {
                 let line = format!("Через «{}»", menu_text(&vpn.name));
                 AppendMenuW(menu, check(on), ID_LANE_FIRST as usize + index, wide(&line).as_ptr());
             }
+            // Что делать без VPN — там же, где выбирают VPN. Строка есть и
+            // тогда, когда выбора нет: серой, с пояснением почему.
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let usable = if block.can_change { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let ticked = if block.on { MF_CHECKED } else { 0 };
+            AppendMenuW(
+                menu,
+                usable | ticked,
+                ID_LANE_BLOCK as usize,
+                wide("Блокировать, если не через VPN").as_ptr(),
+            );
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&menu_text(&block.note)).as_ptr());
             let mut rect: RECT = std::mem::zeroed();
             GetWindowRect(self.lane_button, &mut rect);
             let chosen = TrackPopupMenu(
@@ -1811,6 +1869,12 @@ impl App {
             DestroyMenu(menu);
             chosen as u32
         };
+        if chosen == ID_LANE_BLOCK {
+            if block.can_change {
+                self.set_block(&target, !block.on);
+            }
+            return;
+        }
         let vpn = match chosen {
             ID_LANE_DEFAULT => None,
             id if (ID_LANE_FIRST..ID_LANE_FIRST + VPN_MENU_LIMIT as u32).contains(&id) => {
@@ -1879,6 +1943,138 @@ impl App {
         };
         self.set_hint(&hint, false);
         svc::save_policy(Target::new(self.hwnd), policy);
+    }
+
+    /// «Блокировать, если не через VPN» у правила: `on` — блокировать.
+    ///
+    /// Выключение спрашивает согласия: это ослабление защиты, и цена его —
+    /// трафик приложения у домашнего провайдера, пока VPN нет, — названа до
+    /// решения. Правило ищется заново после вопроса, как в `set_lane`.
+    fn set_block(&mut self, target: &AppTarget, on: bool) {
+        self.catch_up_policy();
+        let Some(rule) = self.policy.rules.iter().find(|rule| rule.target == *target) else {
+            return;
+        };
+        if rule.block_outside == on || rule.mechanism() != Mechanism::Divert {
+            return;
+        }
+        let name = self.shown_name(target);
+        if !on {
+            let text = format!(
+                "Без VPN {name} будет ходить напрямую — мимо VPN, через домашний интернет: \
+                 его трафик увидит домашний провайдер, а сайты — домашний адрес.\n\n\
+                 Когда VPN поднимется, новые соединения {name} пойдут через него, а уже \
+                 открытые напрямую окно предложит перевести в VPN.\n\n\
+                 Пока служба не работает, сеть {name} тоже не закрывается."
+            );
+            let answer = unsafe {
+                MessageBoxW(
+                    self.hwnd,
+                    wide(&text).as_ptr(),
+                    wide("Без VPN — напрямую").as_ptr(),
+                    MB_OKCANCEL | MB_ICONQUESTION,
+                )
+            };
+            if answer != IDOK {
+                return;
+            }
+            self.catch_up_policy();
+        }
+        let mut policy = self.policy.clone();
+        let Some(rule) = policy.rules.iter_mut().find(|rule| rule.target == *target) else {
+            // Правило убрали, пока висел вопрос.
+            return;
+        };
+        rule.block_outside = on;
+        self.set_hint(
+            &if on {
+                format!("{name}: без VPN блокируется…")
+            } else {
+                format!("{name}: без VPN — напрямую…")
+            },
+            false,
+        );
+        svc::save_policy(Target::new(self.hwnd), policy);
+    }
+
+    /// Есть ли находка, о которой ещё не спрашивали.
+    fn offer_waiting(&self) -> bool {
+        !unasked(&self.direct, &self.asked_moves).is_empty()
+    }
+
+    /// Спросить, переводить ли в VPN соединения, которые идут мимо него.
+    ///
+    /// Один вопрос на все правила с новыми находками, по одному разу на
+    /// находку: «нет» — тоже ответ. Окно спрятано в трей или свёрнуто —
+    /// вопроса не задаём (ответить на него было бы некому, а выскочивший
+    /// вопрос без окна сбивает с толку), а показываем уведомление у значка;
+    /// спросим, когда окно покажут (`WM_SHOWWINDOW` → `svc::WM_OFFER`).
+    ///
+    /// Зовётся только из верхнего обработчика или из `Shell::settle`: вопрос —
+    /// модальное окно, и `App` на это время должен быть нашим.
+    fn offer_move(&mut self) {
+        if !self.linked || self.leaving {
+            return;
+        }
+        let fresh: Vec<(AppTarget, u32, u64)> = unasked(&self.direct, &self.asked_moves)
+            .into_iter()
+            .filter(|(target, _, _)| {
+                self.policy
+                    .rules
+                    .iter()
+                    .any(|rule| rule.target == *target && rule.mechanism() == Mechanism::Divert)
+            })
+            .cloned()
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        let items: Vec<(String, u32)> =
+            fresh.iter().map(|(target, count, _)| (self.shown_name(target), *count)).collect();
+        let here = unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 };
+        if !here {
+            let news = fresh.iter().any(|(target, _, epoch)| self.ballooned.get(&target.key()) != Some(epoch));
+            if news {
+                for (target, _, epoch) in &fresh {
+                    self.ballooned.insert(target.key(), *epoch);
+                }
+                self.tray.balloon("Соединения мимо VPN", &move_balloon(&items));
+            }
+            return;
+        }
+        // Отметка — до вопроса: пока он открыт, придут новые ответы службы с
+        // той же находкой, и второй такой же вопрос был бы лишним.
+        for (target, _, epoch) in &fresh {
+            self.asked_moves.insert(target.key(), *epoch);
+        }
+        let answer = unsafe {
+            MessageBoxW(
+                self.hwnd,
+                wide(&move_question(&items)).as_ptr(),
+                wide("Соединения мимо VPN").as_ptr(),
+                MB_YESNO | MB_ICONQUESTION,
+            )
+        };
+        if answer != IDYES {
+            self.set_hint(
+                "соединения мимо VPN оставлены как есть — они закроются сами или при перезапуске \
+                 приложения",
+                false,
+            );
+            return;
+        }
+        let rules: Vec<(AppTarget, String)> =
+            fresh.into_iter().zip(items).map(|((target, _, _), (name, _))| (target, name)).collect();
+        self.set_hint("перевожу соединения в VPN…", false);
+        // Служба перепроверит каждое соединение сама: пока висел вопрос, они
+        // могли закрыться, а процессы — смениться.
+        svc::move_to_tunnel(Target::new(self.hwnd), rules);
+    }
+
+    /// Пора посмотреть, не спросить ли о переводе: сообщением самому себе,
+    /// чтобы вопрос шёл из верхнего обработчика, а не изнутри этого.
+    fn post_offer(&self) {
+        unsafe { PostMessageW(self.hwnd, svc::WM_OFFER, 0, 0) };
     }
 
     fn pick_ovpn(&self) -> Option<PathBuf> {
@@ -1973,6 +2169,11 @@ impl App {
             Event::PolicyChanged(policy) => {
                 self.policy = policy;
                 self.refresh_list();
+                // Вопрос о переводе выбирает правила по списку; без списка
+                // он мог промолчать (см. `Reply::Policy`).
+                if self.offer_waiting() {
+                    self.post_offer();
+                }
                 // От списка зависит, поднят ли перехват: появилось первое
                 // правило пути B — он поднялся, ушло последнее — погас.
                 svc::load_state(Target::new(self.hwnd));
@@ -1999,6 +2200,12 @@ impl App {
                     self.supervised = targets;
                     self.refresh_list();
                 }
+                // Этим же событием служба зовёт посмотреть состояние, когда
+                // нашла соединения мимо VPN: своего события для этого нет и
+                // быть не может — окно прежней версии рвало бы подписку на
+                // незнакомом. Событие редкое: правило переходит между
+                // «никого» и «кто-то есть».
+                svc::load_state(Target::new(self.hwnd));
             }
             Event::VpnChanged(vpns) => {
                 if self.vpns != vpns {
@@ -2037,6 +2244,10 @@ impl App {
             self.updates = None;
             self.settings_wanted = None;
             self.supervised.clear();
+            // Без службы о прямых соединениях судить не по чему; вопрос по
+            // устаревшей находке был бы ложью.
+            self.direct.clear();
+            self.per_rule_block = false;
             // Что мы знали о процессах, устарело в тот же миг: без службы
             // некому сказать, что они закончились. Лучше пусто, чем ложь.
             self.processes.clear();
@@ -2051,6 +2262,12 @@ impl App {
             Reply::Policy(policy) => {
                 self.policy = policy;
                 self.refresh_list();
+                // При подключении к службе состояние может прийти раньше
+                // списка, и вопрос о переводе, сверяясь с пустым списком,
+                // промолчал бы до следующего состояния. Теперь список есть.
+                if self.offer_waiting() {
+                    self.post_offer();
+                }
             }
             Reply::State(status) => self.take_state(status),
             Reply::SettingsState(asked, status) => {
@@ -2139,6 +2356,10 @@ impl App {
                 // делу.
                 svc::load_state(Target::new(self.hwnd));
             }
+            Reply::Moved(text) => {
+                self.set_hint(&text, false);
+                svc::load_state(Target::new(self.hwnd));
+            }
             Reply::Launched(name) => {
                 self.set_hint(&format!("{name} запущен — его трафик идёт через туннель"), false)
             }
@@ -2148,6 +2369,16 @@ impl App {
 
     /// Состояние службы пришло — по какому бы вопросу ни спрашивали.
     fn take_state(&mut self, status: Status) {
+        // Соединения мимо VPN — до всего остального: решение «спросить ли»
+        // ниже от них зависит.
+        let direct: Vec<(AppTarget, u32, u64)> = status
+            .traffic
+            .iter()
+            .filter(|rule| rule.direct > 0)
+            .map(|rule| (rule.target.clone(), rule.direct, rule.direct_epoch))
+            .collect();
+        self.direct = direct;
+        self.per_rule_block = status.per_rule_block;
         // Служба новее окна — значит, обновление уже поставлено и файл
         // окна подменён: пора стать новым и самому.
         self.divert_error = status.divert_error.clone();
@@ -2177,6 +2408,11 @@ impl App {
         self.refresh_head();
         if renamed {
             self.refresh_list();
+        }
+        // Спросить о переводе — не отсюда: сюда приходят и из обработчиков,
+        // которые сами ещё что-то сделают после.
+        if self.offer_waiting() && !self.leaving {
+            self.post_offer();
         }
     }
 
@@ -2533,6 +2769,16 @@ fn same_name(left: &str, right: &str) -> bool {
 
 /// Что в колонке «Куда» у правила.
 fn where_to(rule: &AppRule, vpns: &[VpnState], known: bool) -> String {
+    let lane = lane_of(rule, vpns, known);
+    if rule.routing == Routing::Tunnel && !rule.blocks_outside() {
+        format!("{lane}, без VPN — напрямую")
+    } else {
+        lane
+    }
+}
+
+/// Куда ведётся правило, пока VPN есть.
+fn lane_of(rule: &AppRule, vpns: &[VpnState], known: bool) -> String {
     match (rule.routing, &rule.vpn) {
         (Routing::Direct, _) => "напрямую".to_owned(),
         (Routing::Tunnel, None) => "в VPN".to_owned(),
@@ -2544,6 +2790,97 @@ fn where_to(rule: &AppRule, vpns: &[VpnState], known: bool) -> String {
         }
         (Routing::Tunnel, Some(name)) => format!("{name} — нет такого"),
     }
+}
+
+/// Галочка «Блокировать, если не через VPN» в меню «Куда…».
+#[derive(Debug, PartialEq, Eq)]
+struct BlockView {
+    /// Стоит ли галочка — на деле, а не по записи: у пути A она стоит всегда.
+    on: bool,
+    can_change: bool,
+    /// Серая строка под галочкой: что это значит сейчас или почему выбора нет.
+    note: String,
+}
+
+/// `known` — служба знает этот выбор (`Status::per_rule_block`).
+fn block_view(rule: &AppRule, known: bool) -> BlockView {
+    let on = rule.blocks_outside();
+    if rule.mechanism() != Mechanism::Divert {
+        return BlockView {
+            on,
+            can_change: false,
+            note: "Запуск через лончер привязан к VPN — без него приложение всегда без сети".to_owned(),
+        };
+    }
+    if !known {
+        return BlockView {
+            on,
+            can_change: false,
+            note: "Служба старее окна и этого выбора не знает — обнови программу установщиком"
+                .to_owned(),
+        };
+    }
+    let note = if on {
+        "Пока VPN нет — соединения приложения отклоняются"
+    } else {
+        "Пока VPN нет — напрямую; когда VPN вернётся, окно предложит перевести соединения"
+    };
+    BlockView { on, can_change: true, note: note.to_owned() }
+}
+
+/// Находки, о которых ещё не спрашивали: соединений больше нуля, номер не
+/// тот, о котором спросили.
+fn unasked<'a>(
+    direct: &'a [(AppTarget, u32, u64)],
+    asked: &HashMap<String, u64>,
+) -> Vec<&'a (AppTarget, u32, u64)> {
+    direct
+        .iter()
+        .filter(|(target, count, epoch)| *count > 0 && asked.get(&target.key()) != Some(epoch))
+        .collect()
+}
+
+/// «1 соединение», «3 соединения», «5 соединений».
+fn connections(count: u32) -> String {
+    let word = match (count % 10, count % 100) {
+        (_, 11..=14) => "соединений",
+        (1, _) => "соединение",
+        (2..=4, _) => "соединения",
+        _ => "соединений",
+    };
+    format!("{count} {word}")
+}
+
+/// Вопрос о переводе: приложения и сколько у каждого соединений мимо VPN.
+fn move_question(items: &[(String, u32)]) -> String {
+    let (head, who) = match items {
+        [(name, count)] => {
+            let goes = if count % 10 == 1 && count % 100 != 11 { "идёт" } else { "идут" };
+            (format!("У «{name}» {} {goes} мимо VPN.", connections(*count)), "приложение переподключится")
+        }
+        many => {
+            let mut text = "Мимо VPN идут соединения приложений:".to_owned();
+            for (name, count) in many {
+                text.push_str(&format!("\n    «{name}» — {}", connections(*count)));
+            }
+            (text, "приложения переподключатся")
+        }
+    };
+    format!(
+        "{head}\nОни открыты, пока VPN не было или служба не работала.\n\n\
+         Перевести их в VPN? Соединения оборвутся, и {who} уже через VPN.\n\n\
+         Нет — они останутся как есть, пока не закроются сами; об этих соединениях \
+         окно больше не спросит."
+    )
+}
+
+/// Уведомление у значка, пока окно спрятано.
+fn move_balloon(items: &[(String, u32)]) -> String {
+    let what = match items {
+        [(name, count)] => format!("У «{name}» {} мимо VPN.", connections(*count)),
+        many => format!("Соединения мимо VPN у приложений: {}.", many.len()),
+    };
+    format!("{what} Открой окно vpnsplit — там можно перевести их в VPN.")
 }
 
 /// Строка о своих подключениях под состоянием туннеля.
@@ -2586,7 +2923,8 @@ fn show_window(hwnd: HWND) {
 fn tray_click(hwnd: HWND, mouse: u32) {
     match mouse {
         WM_RBUTTONUP => tray::menu(hwnd),
-        WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_window(hwnd),
+        // Щелчок по уведомлению у значка — тоже «открыть окно».
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => show_window(hwnd),
         _ => {}
     }
 }
@@ -2607,6 +2945,7 @@ fn needs_app(message: u32) -> bool {
                 | svc::WM_EVENT
                 | svc::WM_LINK
                 | svc::WM_REPLY
+                | svc::WM_OFFER
         )
 }
 
@@ -2679,6 +3018,14 @@ pub unsafe extern "system" fn wndproc(
         svc::WM_TRAY => {
             tray_click(hwnd, (lparam as u32) & 0xFFFF);
             return 0;
+        }
+        WM_SHOWWINDOW if wparam != 0 => {
+            // Окно показывают — из трея, вторым запуском, после
+            // автозапуска. Если, пока оно было спрятано, нашлись соединения
+            // мимо VPN, спросить пора сейчас; сам вопрос — потом, из
+            // верхнего обработчика.
+            PostMessageW(hwnd, svc::WM_OFFER, 0, 0);
+            return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         WM_COMMAND if (wparam & 0xFFFF) as u32 == tray::ID_OPEN => {
             show_window(hwnd);
@@ -2778,6 +3125,8 @@ unsafe fn while_busy(
             }
         }
         svc::WM_LINK => shell.postpone(Later::Link(wparam != 0)),
+        // Вопрос о переводе ждёт, пока внешний обработчик вернёт `App`.
+        svc::WM_OFFER => shell.offer.set(true),
         svc::WM_REPLY => {
             if let Some(reply) = svc::take::<Reply>(lparam) {
                 if let Reply::Policy(policy) = &*reply {
@@ -2824,6 +3173,11 @@ impl App {
             }
             WM_SIZE => {
                 self.layout();
+                // Окно развернули из свёрнутого: вопрос, отложенный ради
+                // этого, — пора.
+                if wparam as u32 != SIZE_MINIMIZED && self.offer_waiting() {
+                    self.post_offer();
+                }
                 0
             }
             WM_DPICHANGED => {
@@ -2866,6 +3220,10 @@ impl App {
                 }
                 0
             }
+            svc::WM_OFFER => {
+                self.offer_move();
+                0
+            }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
     }
@@ -2874,8 +3232,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        divert_state, restart_plan, settings_view, short, store_choices, under, Restart,
-        RESTARTED_FOR_UNKNOWN,
+        block_view, connections, divert_state, move_balloon, move_question, restart_plan,
+        settings_view, short, store_choices, unasked, under, Restart, RESTARTED_FOR_UNKNOWN,
     };
     use std::path::Path;
     use vpnsplit_core::{AppTarget, UpdateState};
@@ -3100,6 +3458,11 @@ mod tests {
         assert_eq!(super::where_to(&rule, &vpns, true), "Старое — нет такого");
         // Пока служба о подключениях не рассказала, зря не пугаем.
         assert_eq!(super::where_to(&rule, &[], false), "Старое");
+        // Без VPN — напрямую: пометка рядом с тем, куда ведётся.
+        rule.block_outside = false;
+        assert_eq!(super::where_to(&rule, &vpns, true), "Старое — нет такого, без VPN — напрямую");
+        rule.vpn = None;
+        assert_eq!(super::where_to(&rule, &vpns, true), "в VPN, без VPN — напрямую");
         rule.routing = Routing::Direct;
         assert_eq!(super::where_to(&rule, &vpns, true), "напрямую");
         // Одно подключение — одной строкой, несколько — списком.
@@ -3176,6 +3539,65 @@ mod tests {
                 assert_eq!(divert_state(false, divert, supervised), "неизвестно");
             }
         }
+    }
+
+    #[test]
+    fn the_block_choice_is_offered_only_where_it_has_effect() {
+        use std::path::PathBuf;
+        use vpnsplit_core::AppRule;
+        let mut family = AppRule::tunnel_family(AppTarget::Package("Telegram_1".to_owned()));
+        let on = block_view(&family, true);
+        assert!(on.on && on.can_change, "{on:?}");
+        assert!(on.note.contains("отклоняются"), "{on:?}");
+        family.block_outside = false;
+        let off = block_view(&family, true);
+        assert!(!off.on && off.can_change && off.note.contains("напрямую"), "{off:?}");
+        // Служба старее выбора: она его выбросит — галочка серая, сказано почему.
+        let old = block_view(&family, false);
+        assert!(!old.can_change && old.note.contains("старее"), "{old:?}");
+        // Лончер: выбора нет, галочка стоит, как ни записано.
+        let mut launched = AppRule::tunnel(AppTarget::Executable(PathBuf::from(r"C:\app.exe")));
+        launched.block_outside = false;
+        let strict = block_view(&launched, true);
+        assert!(strict.on && !strict.can_change && strict.note.contains("лончер"), "{strict:?}");
+    }
+
+    #[test]
+    fn each_finding_is_asked_about_once() {
+        use std::collections::HashMap;
+        let tg = AppTarget::Package("Telegram_1".to_owned());
+        let chat = AppTarget::Package("Chat_1".to_owned());
+        let direct = vec![(tg.clone(), 3, 100), (chat.clone(), 1, 200), (AppTarget::Package("Z".to_owned()), 0, 5)];
+        let mut asked = HashMap::new();
+        assert_eq!(unasked(&direct, &asked).len(), 2, "без соединений спрашивать не о чем");
+        asked.insert(tg.key(), 100);
+        assert_eq!(unasked(&direct, &asked), vec![&direct[1]]);
+        // Новая находка у того же правила — новый вопрос.
+        asked.insert(chat.key(), 200);
+        let later = vec![(tg, 4, 101)];
+        assert_eq!(unasked(&later, &asked).len(), 1);
+        assert!(unasked(&direct, &asked).is_empty());
+    }
+
+    #[test]
+    fn the_question_names_each_app_and_its_connections() {
+        assert_eq!(connections(1), "1 соединение");
+        assert_eq!(connections(3), "3 соединения");
+        assert_eq!(connections(5), "5 соединений");
+        assert_eq!(connections(11), "11 соединений");
+        assert_eq!(connections(12), "12 соединений");
+        assert_eq!(connections(21), "21 соединение");
+        assert_eq!(connections(22), "22 соединения");
+        let one = move_question(&[("Telegram".to_owned(), 3)]);
+        assert!(one.starts_with("У «Telegram» 3 соединения идут мимо VPN."), "{one}");
+        assert!(one.contains("Перевести их в VPN? Соединения оборвутся, и приложение переподключится уже через VPN."), "{one}");
+        let single = move_question(&[("Telegram".to_owned(), 1)]);
+        assert!(single.starts_with("У «Telegram» 1 соединение идёт мимо VPN."), "{single}");
+        let two = move_question(&[("Telegram".to_owned(), 2), ("ChatGPT".to_owned(), 5)]);
+        assert!(two.contains("«Telegram» — 2 соединения") && two.contains("«ChatGPT» — 5 соединений"), "{two}");
+        assert!(two.contains("приложения переподключатся"), "{two}");
+        assert!(move_balloon(&[("Telegram".to_owned(), 2)]).starts_with("У «Telegram» 2 соединения мимо VPN."));
+        assert!(move_balloon(&[("A".to_owned(), 1), ("B".to_owned(), 1)]).contains("у приложений: 2"));
     }
 
     #[test]

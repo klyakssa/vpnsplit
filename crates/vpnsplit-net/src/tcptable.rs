@@ -10,13 +10,22 @@
 //! раньше нашей ручки, остаётся только эта таблица.
 //!
 //! Прав администратора не требует: обычный пользователь видит владельцев
-//! всех соединений.
+//! всех соединений. Оборвать соединение (`kill`) — требует: это делает
+//! служба под SYSTEM.
 
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, SetTcpEntry, MIB_TCPROW_LH, MIB_TCPROW_LH_0, MIB_TCP_STATE_DELETE_TCB,
+    MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_SYN_SENT, TCP_TABLE_OWNER_PID_ALL,
+};
 use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+/// Соединение установлено (`MIB_TCP_STATE_ESTAB`).
+pub const ESTABLISHED: u32 = MIB_TCP_STATE_ESTAB as u32;
+/// Начало соединения отправлено, ответа ещё нет (`MIB_TCP_STATE_SYN_SENT`).
+pub const SYN_SENT: u32 = MIB_TCP_STATE_SYN_SENT as u32;
 
 /// Строка таблицы: соединение и его хозяин.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +35,8 @@ pub struct Connection {
     pub remote: Ipv4Addr,
     pub remote_port: u16,
     pub pid: u32,
+    /// Состояние, `MIB_TCP_STATE`: слушает, установлено, закрывается.
+    pub state: u32,
 }
 
 /// `MIB_TCPROW_OWNER_PID`. Порты лежат в младших двух байтах двойного
@@ -113,13 +124,13 @@ fn parse(buffer: &[u8]) -> Vec<Connection> {
         let at = 4 + i * std::mem::size_of::<Row>();
         // Строки идут вплотную и выровнены по 4 байта, как и само число.
         let row: Row = unsafe { std::ptr::read_unaligned(buffer[at..].as_ptr() as *const Row) };
-        let _ = row.state;
         result.push(Connection {
             local: Ipv4Addr::from(row.local_addr.to_ne_bytes()),
             local_port: port(row.local_port),
             remote: Ipv4Addr::from(row.remote_addr.to_ne_bytes()),
             remote_port: port(row.remote_port),
             pid: row.pid,
+            state: row.state,
         });
     }
     result
@@ -129,6 +140,45 @@ fn parse(buffer: &[u8]) -> Vec<Connection> {
 fn port(value: u32) -> u16 {
     let bytes = value.to_ne_bytes();
     u16::from_be_bytes([bytes[0], bytes[1]])
+}
+
+/// Обратное к `port`: порт в двойное слово так, как его ждёт система.
+fn port_word(port: u16) -> u32 {
+    let [high, low] = port.to_be_bytes();
+    u32::from_ne_bytes([high, low, 0, 0])
+}
+
+/// Адрес в двойное слово: байты адреса по порядку, как в таблице.
+fn address_word(address: Ipv4Addr) -> u32 {
+    u32::from_ne_bytes(address.octets())
+}
+
+/// Строка для `SetTcpEntry`, которая велит оборвать это соединение.
+fn delete_row(connection: &Connection) -> MIB_TCPROW_LH {
+    MIB_TCPROW_LH {
+        Anonymous: MIB_TCPROW_LH_0 { State: MIB_TCP_STATE_DELETE_TCB },
+        dwLocalAddr: address_word(connection.local),
+        dwLocalPort: port_word(connection.local_port),
+        dwRemoteAddr: address_word(connection.remote),
+        dwRemotePort: port_word(connection.remote_port),
+    }
+}
+
+/// Оборвать соединение: `SetTcpEntry` с состоянием `DELETE_TCB`. Обе
+/// стороны узнают об этом как о сбросе — приложение получает ошибку на
+/// сокете и, если умеет, соединяется заново.
+///
+/// Нужны права администратора (служба работает под SYSTEM). Соединение
+/// называется всей четвёркой — местным и удалённым адресом и портом, — и
+/// только такое, какое есть в таблице прямо сейчас: номер процесса здесь не
+/// участвует вовсе, поэтому проверять хозяина — дело вызывающего, и делать
+/// это надо прямо перед вызовом.
+pub fn kill(connection: &Connection) -> std::io::Result<()> {
+    let row = delete_row(connection);
+    match unsafe { SetTcpEntry(&row) } {
+        0 => Ok(()),
+        code => Err(std::io::Error::from_raw_os_error(code as i32)),
+    }
 }
 
 /// Кому принадлежит соединение с этим местным портом и этим собеседником.
@@ -191,6 +241,76 @@ mod tests {
         let value = u32::from_ne_bytes([0x01, 0xBB, 0, 0]);
         assert_eq!(port(value), 443);
         assert_eq!(port(u32::from_ne_bytes([0, 80, 0, 0])), 80);
+    }
+
+    /// Строка, которой соединение обрывается, должна называть его ровно
+    /// теми же числами, какими его называет таблица: ошибка в порядке байтов
+    /// оборвала бы не то соединение или никакое.
+    #[test]
+    fn the_row_that_kills_a_connection_names_it_as_the_table_does() {
+        let connection = Connection {
+            local: Ipv4Addr::new(192, 168, 31, 35),
+            local_port: 50123,
+            remote: Ipv4Addr::new(149, 154, 167, 51),
+            remote_port: 443,
+            pid: 4242,
+            state: ESTABLISHED,
+        };
+        let row = delete_row(&connection);
+        // Та же строка, сложенная в буфер таблицы, читается обратно в то же
+        // соединение.
+        let table = Row {
+            state: unsafe { row.Anonymous.dwState },
+            local_addr: row.dwLocalAddr,
+            local_port: row.dwLocalPort,
+            remote_addr: row.dwRemoteAddr,
+            remote_port: row.dwRemotePort,
+            pid: 4242,
+        };
+        let mut buffer = 1u32.to_ne_bytes().to_vec();
+        for word in [table.state, table.local_addr, table.local_port, table.remote_addr, table.remote_port, table.pid] {
+            buffer.extend_from_slice(&word.to_ne_bytes());
+        }
+        let back = parse(&buffer);
+        assert_eq!(back, vec![Connection { state: MIB_TCP_STATE_DELETE_TCB as u32, ..connection }]);
+        // Порт: два старших по смыслу байта — первыми.
+        assert_eq!(port_word(443).to_ne_bytes(), [0x01, 0xBB, 0, 0]);
+        assert_eq!(port(port_word(50123)), 50123);
+    }
+
+    /// Обрыв настоящего соединения. Без прав администратора Windows
+    /// отказывает — тогда проверка честно говорит, что её не было.
+    #[test]
+    fn a_killed_connection_leaves_the_table() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("слушатель");
+        let address = listener.local_addr().expect("адрес слушателя");
+        let mut client = TcpStream::connect(address).expect("соединение");
+        let (_accepted, _) = listener.accept().expect("приём");
+        client.write_all(b"x").expect("запись");
+        let local = client.local_addr().expect("местный адрес");
+        let row = connections()
+            .expect("таблица TCP")
+            .into_iter()
+            .find(|c| c.local_port == local.port() && c.remote_port == address.port())
+            .expect("своё соединение в таблице");
+        assert_eq!(row.state, ESTABLISHED);
+        match kill(&row) {
+            Ok(()) => {
+                let still = connections()
+                    .expect("таблица TCP")
+                    .into_iter()
+                    .any(|c| c.local_port == local.port() && c.remote_port == address.port() && c.state == ESTABLISHED);
+                assert!(!still, "соединение осталось установленным");
+                // Сокет узнаёт о сбросе: чтение кончается ошибкой или концом.
+                client.set_read_timeout(Some(std::time::Duration::from_secs(2))).ok();
+                let mut byte = [0u8; 1];
+                assert!(!matches!(client.read(&mut byte), Ok(1)));
+            }
+            Err(e) => println!("ПРОВЕРКИ НЕ БЫЛО: Windows не дала оборвать соединение ({e}) — нужны права администратора"),
+        }
     }
 
     /// Таблица выросла между вопросом о размере и чтением: надо спросить

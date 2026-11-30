@@ -105,6 +105,15 @@ pub enum Request {
     /// процесса при разных настройках доставки. Ничего не перехватывает:
     /// служба запускает пустые процессы и засекает время до события.
     ProbeFlush { rounds: u32 },
+    /// Перевести в VPN соединения приложения, которые идут мимо него
+    /// (`RuleTraffic::direct`): служба перепроверяет каждое — процесс всё
+    /// ещё под этим правилом и тот же, соединение всё ещё прямое — и рвёт
+    /// его. Приложение переподключается, и новое соединение уходит в VPN.
+    /// Ответ — `Response::Moved`.
+    ///
+    /// Старая служба такого запроса не знает и отвечает ошибкой разбора с
+    /// «unknown variant» — окно переводит её в «служба старее окна».
+    MoveToTunnel { rule: AppTarget },
 }
 
 impl Request {
@@ -149,6 +158,11 @@ impl Request {
             | Request::VpnAction { .. }
             | Request::SetVpnLogin { .. }
             | Request::CheckUpdate => false,
+            // Рвёт соединения только процессов, которые правило списка и так
+            // велит вести в VPN, и только прямые: делает с ними то же, что
+            // сделал бы перезапуск приложения. Чужого трафика не трогает, а
+            // спрашивает окно — без повышения прав.
+            Request::MoveToTunnel { .. } => false,
             // Решение автора: выключить и включить обновления может любой,
             // кто открыл окно. Запретить их всем — дело администратора, и
             // для этого есть файл `no-update` в защищённом каталоге данных:
@@ -237,6 +251,23 @@ pub enum Response {
     Status(Status),
     Policy(Policy),
     Error(String),
+    /// Ответ на `MoveToTunnel`. Приходит только тому, кто этот запрос
+    /// прислал, то есть клиенту, который этот ответ уже знает.
+    Moved(Moved),
+}
+
+/// Чем кончился перевод соединений в VPN.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct Moved {
+    /// Оборвано: приложение откроет их заново, уже через VPN.
+    pub moved: u32,
+    /// Не тронуто: соединение уже закрылось, перестало быть прямым или
+    /// процесс больше не тот, — рвать его было бы уже не за что.
+    #[serde(default)]
+    pub skipped: u32,
+    /// Оборвать не удалось — Windows отказала.
+    #[serde(default)]
+    pub failed: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -377,6 +408,12 @@ pub struct Status {
     /// обновлений она не знает, и окно её не предлагает.
     #[serde(default)]
     pub updates: Option<UpdateState>,
+    /// Служба знает выбор «блокировать, если не через VPN» у правил
+    /// (`AppRule::block_outside`). Ложь — служба старее: она это поле при
+    /// сохранении выбросит и будет блокировать по-прежнему, поэтому окно
+    /// делает выбор недоступным, а не обещает того, чего не будет.
+    #[serde(default)]
+    pub per_rule_block: bool,
 }
 
 /// Обновления глазами службы — для окна «Настройки…».
@@ -433,6 +470,25 @@ pub struct RuleTraffic {
     pub local: u64,
     /// Портов UDP, уведённых в туннель.
     pub udp: u64,
+    /// Соединений, отпущенных напрямую, пока VPN приложения не было: так
+    /// велит выбор «блокировать, если не через VPN», выключенный у правила.
+    /// Это не утечка и не чужой перехват — отдельное число.
+    #[serde(default)]
+    pub bypass: u64,
+    /// Сколько соединений приложения идут мимо VPN прямо сейчас: открыты,
+    /// пока VPN не было или служба не работала. Их можно перевести в VPN
+    /// (`Request::MoveToTunnel`). Служба ищет их, когда VPN приложения
+    /// поднимается и когда она сама стартует при работающем приложении, а
+    /// закрывшиеся выбрасывает при каждом вопросе о состоянии.
+    #[serde(default)]
+    pub direct: u32,
+    /// Номер находки, к которой относится `direct`. Меняется, когда служба
+    /// находит у правила новые прямые соединения; окно спрашивает человека
+    /// один раз на номер. Это время находки в миллисекундах, а не счётчик:
+    /// счётчик начинался бы с нуля при каждом перезапуске службы, и окно
+    /// приняло бы новую находку за уже отвергнутую.
+    #[serde(default)]
+    pub direct_epoch: u64,
 }
 
 impl RuleTraffic {
@@ -445,19 +501,47 @@ impl RuleTraffic {
     /// отпущено. Их забрала другая программа перехвата, стоящая раньше
     /// службы, либо они не состоялись.
     pub fn unseen(&self) -> u64 {
-        self.connects.saturating_sub(self.led).saturating_sub(self.past)
+        self.counts().unseen()
     }
 
     pub fn describe(&self) -> String {
-        describe_traffic(
-            self.connects,
-            self.led,
-            self.past,
-            self.before,
-            self.v6,
-            self.local,
-            self.udp,
-        )
+        describe_counts(&self.counts())
+    }
+
+    fn counts(&self) -> Counts {
+        Counts {
+            connects: self.connects,
+            led: self.led,
+            past: self.past,
+            before: self.before,
+            bypass: self.bypass,
+            v6: self.v6,
+            local: self.local,
+            udp: self.udp,
+        }
+    }
+}
+
+/// Счётчики соединений одного процесса или правила — то, что описывает
+/// `describe_counts`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Counts {
+    pub connects: u64,
+    pub led: u64,
+    pub past: u64,
+    pub before: u64,
+    /// Отпущено напрямую, пока VPN не было, по выбору правила.
+    pub bypass: u64,
+    pub v6: u64,
+    pub local: u64,
+    pub udp: u64,
+}
+
+impl Counts {
+    /// Соединений наружу, начала которых служба не видела: ни уведено, ни
+    /// отпущено как чужое, ни отпущено напрямую по выбору правила.
+    pub fn unseen(&self) -> u64 {
+        self.connects.saturating_sub(self.led).saturating_sub(self.past).saturating_sub(self.bypass)
     }
 }
 
@@ -484,10 +568,23 @@ pub fn describe_traffic(
     local: u64,
     udp: u64,
 ) -> String {
-    let unseen = connects.saturating_sub(led).saturating_sub(past);
+    describe_counts(&Counts { connects, led, past, before, bypass: 0, v6, local, udp })
+}
+
+/// То же, что `describe_traffic`, со всеми счётчиками разом — и с пятым
+/// исходом: соединениями, отпущенными напрямую по выбору правила, пока VPN
+/// не было. Он назван отдельно и спокойно: это не утечка (так велел
+/// человек) и не чужой перехват. Без него такие соединения попадали бы в
+/// «до службы не дошло», и объяснение при этом числе было бы неправдой.
+pub fn describe_counts(counts: &Counts) -> String {
+    let Counts { connects, led, past, before, bypass, v6, local, udp } = *counts;
+    let unseen = counts.unseen();
     let mut text = format!("соединений наружу {connects}, уведено в туннель {led}");
     if past > 0 {
         text.push_str(&format!(" — МИМО ТУННЕЛЯ {past}"));
+    }
+    if bypass > 0 {
+        text.push_str(&format!(", напрямую без VPN (так выбрано) {bypass}"));
     }
     if unseen > 0 {
         text.push_str(&format!(", до службы не дошло {unseen}"));
@@ -524,6 +621,7 @@ impl Default for Status {
             build: 0,
             divert_error: None,
             updates: None,
+            per_rule_block: false,
         }
     }
 }
@@ -644,6 +742,7 @@ mod tests {
             Request::ClearVpnConfig { name: Some("Работа".to_owned()) },
             Request::CheckUpdate,
             Request::SetAutoUpdate { on: false },
+            Request::MoveToTunnel { rule: AppTarget::Package("A_1".to_owned()) },
         ] {
             assert!(!open.privileged(), "{open:?}");
         }
@@ -692,6 +791,64 @@ mod tests {
         let text = describe_traffic(45, 45, 0, 84, 0, 0, 11);
         assert!(text.contains("открыто до правила 84"), "{text}");
         assert!(!text.contains("МИМО"), "{text}");
+    }
+
+    #[test]
+    fn connections_let_out_by_choice_are_neither_a_leak_nor_unseen() {
+        // Правило без «блокировать»: VPN упал, три соединения ушли напрямую
+        // — так выбрал человек. «До службы не дошло» про них было бы
+        // неправдой, «МИМО ТУННЕЛЯ» — ложной тревогой.
+        let counts = Counts { connects: 5, led: 2, bypass: 3, ..Counts::default() };
+        assert_eq!(counts.unseen(), 0);
+        let text = describe_counts(&counts);
+        assert!(text.contains("напрямую без VPN (так выбрано) 3"), "{text}");
+        assert!(!text.contains("не дошло") && !text.contains("МИМО"), "{text}");
+        // Прежний вид строки не меняется.
+        assert_eq!(
+            describe_counts(&Counts { connects: 4, led: 4, ..Counts::default() }),
+            describe_traffic(4, 4, 0, 0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn direct_connections_travel_and_an_older_service_simply_has_none() {
+        // Служба старее: ни прямых соединений, ни выбора — окно не спросит
+        // о переводе и не предложит галочку.
+        let old = r#"{"target":{"Package":"A_1"},"processes":1,"connects":3,"led":3,"v6":0,"local":0,"udp":0}"#;
+        let rule: RuleTraffic = serde_json::from_str(old).unwrap();
+        assert_eq!((rule.direct, rule.direct_epoch, rule.bypass), (0, 0, 0));
+        let status: Status = serde_json::from_str(
+            r#"{"tunnel":"Down","rules":0,"attached_processes":0,"divert_active":true}"#,
+        )
+        .unwrap();
+        assert!(!status.per_rule_block);
+        // Новая — туда и обратно, одной строкой.
+        let rule = RuleTraffic { direct: 3, direct_epoch: 1_764_500_000_000, bypass: 2, ..rule };
+        let status = Status { traffic: vec![rule], per_rule_block: true, ..Status::default() };
+        let text = serde_json::to_string(&status).unwrap();
+        assert!(!text.contains('\n'), "{text}");
+        assert_eq!(serde_json::from_str::<Status>(&text).unwrap(), status);
+    }
+
+    #[test]
+    fn moving_is_a_request_an_older_service_refuses_in_words_the_window_knows() {
+        let request = Request::MoveToTunnel { rule: AppTarget::Package("A_1".to_owned()) };
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        enum OldRequest {
+            GetStatus,
+            SetAutoUpdate { on: bool },
+        }
+        let refusal = serde_json::from_str::<OldRequest>(&text).unwrap_err().to_string();
+        assert!(refusal.contains("unknown variant"), "{refusal}");
+        // Ответ — тоже одной строкой, а недостающее в нём читается нулём.
+        let answer = Response::Moved(Moved { moved: 2, skipped: 1, failed: 0 });
+        let text = serde_json::to_string(&answer).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), answer);
+        let bare: Response = serde_json::from_str(r#"{"Moved":{"moved":4}}"#).unwrap();
+        assert_eq!(bare, Response::Moved(Moved { moved: 4, ..Moved::default() }));
     }
 
     #[test]

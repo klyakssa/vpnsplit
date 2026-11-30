@@ -12,8 +12,8 @@ pub mod policy;
 
 pub use iface::InterfaceIndex;
 pub use ipc::{
-    describe_traffic, Event, Login, Request, Response, RuleTraffic, Secret, Status, TunnelInfo,
-    TunnelState, UpdateState, VpnAction, VpnState,
+    describe_counts, describe_traffic, Counts, Event, Login, Moved, Request, Response, RuleTraffic,
+    Secret, Status, TunnelInfo, TunnelState, UpdateState, VpnAction, VpnState,
 };
 pub use policy::{AppRule, AppTarget, Mechanism, Mode, Policy, Routing};
 

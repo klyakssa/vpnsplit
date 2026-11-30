@@ -131,6 +131,24 @@ pub struct AppRule {
     /// сокеты к туннелю в момент запуска и подключений не различает.
     #[serde(default)]
     pub vpn: Option<String>,
+    /// «Блокировать, если не через VPN». Да — как было всегда: пока у
+    /// приложения нет VPN, его соединения отклоняются, а программам стоят
+    /// запреты WFP. Нет — без VPN приложение ходит напрямую, а когда VPN
+    /// поднимется, окно предложит перевести его прямые соединения в VPN.
+    ///
+    /// Действует только у правил пути B: путь A привязывает сокеты к
+    /// туннелю при запуске, и пойти напрямую ему нечем (см. `blocks_outside`).
+    ///
+    /// Поле появилось позже самих правил. Политика, записанная прежней
+    /// версией, читается с «да» — то есть ровно с тем поведением, которое у
+    /// неё было: ослаблять защиту молча при обновлении нельзя.
+    #[serde(default = "block_by_default")]
+    pub block_outside: bool,
+}
+
+/// Значение `block_outside` у политики без этого поля.
+fn block_by_default() -> bool {
+    true
 }
 
 impl AppRule {
@@ -141,6 +159,7 @@ impl AppRule {
             include_children: true,
             mechanism: None,
             vpn: None,
+            block_outside: true,
         }
     }
 
@@ -159,12 +178,20 @@ impl AppRule {
             include_children: true,
             mechanism: Some(Mechanism::Divert),
             vpn: None,
+            block_outside: true,
         }
     }
 
     /// Чем это правило перехватывается на самом деле.
     pub fn mechanism(&self) -> Mechanism {
         self.mechanism.unwrap_or_else(|| self.target.mechanism())
+    }
+
+    /// Блокируется ли приложение, пока у него нет VPN, — на деле, а не по
+    /// галочке. У пути A всегда да: сокеты привязаны к туннелю в момент
+    /// запуска, и «пойти напрямую» значило бы перезапустить приложение.
+    pub fn blocks_outside(&self) -> bool {
+        self.block_outside || self.mechanism() == Mechanism::Inject
     }
 }
 
@@ -220,6 +247,22 @@ impl Policy {
             .iter()
             .filter(|rule| rule.mechanism() == Mechanism::Divert && rule.routing == Routing::Tunnel)
             .map(|rule| rule.target.clone())
+            .collect()
+    }
+
+    /// Правила пути B, которым без VPN разрешено ходить напрямую: их
+    /// имена (`AppTarget::key`). Движок перехвата пропускает такие
+    /// соединения как есть, когда вести их некуда, вместо того чтобы
+    /// отклонять.
+    pub fn direct_when_down(&self) -> Vec<String> {
+        self.rules
+            .iter()
+            .filter(|rule| {
+                rule.mechanism() == Mechanism::Divert
+                    && rule.routing == Routing::Tunnel
+                    && !rule.blocks_outside()
+            })
+            .map(|rule| rule.target.key())
             .collect()
     }
 
@@ -357,6 +400,42 @@ mod tests {
         assert_eq!(policy.rules[0].mechanism, None);
         assert_eq!(policy.rules[0].mechanism(), Mechanism::Inject);
         assert!(!policy.needs_divert());
+    }
+
+    #[test]
+    fn a_policy_without_the_block_choice_keeps_blocking() {
+        // Старая политика не знает выбора «блокировать, если не через VPN».
+        // Прочитанная новой версией, она обязана блокировать как раньше:
+        // обновление не должно молча открыть приложению дорогу мимо VPN.
+        let text = r#"{"mode":"OnlySelected","rules":[
+            {"target":{"Package":"Some.App_abc"},"routing":"Tunnel","include_children":true,"mechanism":"Divert"}
+        ]}"#;
+        let policy: Policy = serde_json::from_str(text).unwrap();
+        assert!(policy.rules[0].block_outside);
+        assert!(policy.rules[0].blocks_outside());
+        assert!(policy.direct_when_down().is_empty());
+        // И туда-обратно выбор доживает.
+        let mut policy = policy;
+        policy.rules[0].block_outside = false;
+        let back: Policy = serde_json::from_str(&serde_json::to_string(&policy).unwrap()).unwrap();
+        assert_eq!(back, policy);
+        assert_eq!(back.direct_when_down(), vec!["pkg:some.app_abc".to_owned()]);
+    }
+
+    #[test]
+    fn launcher_rules_always_block_whatever_the_choice() {
+        // Путь A привязывает сокеты к туннелю при запуске: выбор «без VPN —
+        // напрямую» ему не выполнить, и делать вид, что он выполнен, нельзя.
+        let mut rule = AppRule::tunnel(AppTarget::Executable(PathBuf::from(r"C:pp.exe")));
+        rule.block_outside = false;
+        assert!(rule.blocks_outside());
+        let policy = Policy { rules: vec![rule], ..Policy::default() };
+        assert!(policy.direct_when_down().is_empty());
+        // Правило «напрямую» и так ходит мимо VPN — в этот список ему незачем.
+        let mut direct = AppRule::tunnel_family(AppTarget::Package("A_1".to_owned()));
+        direct.routing = Routing::Direct;
+        direct.block_outside = false;
+        assert!(Policy { rules: vec![direct], ..Policy::default() }.direct_when_down().is_empty());
     }
 
     #[test]
