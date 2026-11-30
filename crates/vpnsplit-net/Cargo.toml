@@ -11,6 +11,10 @@ serde_json = "1"
 [dependencies.windows-sys]
 version = "0.59"
 features = [
+    # NtOpenFile с OBJ_DONT_REPARSE: файл программы открывается так, что
+    # ни одна ссылка по дороге не проходится (см. `netpath`).
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -23,6 +27,7 @@ features = [
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_Pipes",

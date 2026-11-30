@@ -404,6 +404,12 @@ pub struct Status {
     /// нужен.
     #[serde(default)]
     pub divert_error: Option<String>,
+    /// Перехват недавно сломался и служба его перезапустила — словами.
+    /// `None` — не было (или служба старее этого поля). Без этого перезапуск
+    /// был бы виден только в журнале, а приложения из списка в эти
+    /// мгновения шли без перехвата.
+    #[serde(default)]
+    pub divert_restarted: Option<String>,
     /// Что с обновлениями. `None` — служба старее этого поля: настройки
     /// обновлений она не знает, и окно её не предлагает.
     #[serde(default)]
@@ -620,6 +626,7 @@ impl Default for Status {
             vpns: Vec::new(),
             build: 0,
             divert_error: None,
+            divert_restarted: None,
             updates: None,
             per_rule_block: false,
         }

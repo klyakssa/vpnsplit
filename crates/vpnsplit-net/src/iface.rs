@@ -54,29 +54,55 @@ impl Adapter {
     }
 }
 
-pub fn list() -> Result<Vec<Adapter>, String> {
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+/// Сколько раз переспрашивать список, если он вырос между вопросом о
+/// размере и чтением. Как в `tcptable::read_table`: обычно хватает второй
+/// попытки, а бесконечный повтор при адаптерах, которые появляются быстрее,
+/// чем мы читаем (или при неверном размере в ответе), вешал бы вызывающего.
+const ATTEMPTS: usize = 8;
+
+/// Больше этого буфер не растёт: список адаптеров в десятки мегабайт — не
+/// список, а ошибка в ответе.
+const LARGEST: u32 = 16 << 20;
+
+/// Читает список вызовом вида `GetAdaptersAddresses`. `Ok(None)` — адаптеров
+/// нет. `Vec<u64>` ради выравнивания структур, как и с блоком WireGuard.
+fn read_list(mut call: impl FnMut(*mut u64, &mut u32) -> u32) -> Result<Option<Vec<u64>>, String> {
     let mut size: u32 = 16 * 1024;
-    let mut buffer: Vec<u64>;
-    loop {
-        // Vec<u64> ради выравнивания структур, как и с блоком WireGuard.
-        buffer = vec![0u64; (size as usize).div_ceil(8)];
-        let status = unsafe {
-            GetAdaptersAddresses(
-                AF_INET as u32,
-                flags,
-                std::ptr::null(),
-                buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
-                &mut size,
-            )
-        };
-        match status {
-            0 => break,
-            111 => continue, // ERROR_BUFFER_OVERFLOW: size уже обновлён
-            232 => return Ok(Vec::new()), // ERROR_NO_DATA: адаптеров нет
+    for _ in 0..ATTEMPTS {
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let mut asked = (buffer.len() * 8) as u32;
+        match call(buffer.as_mut_ptr(), &mut asked) {
+            0 => return Ok(Some(buffer)),
+            111 => {
+                // ERROR_BUFFER_OVERFLOW: в `asked` нужный размер; запас — на
+                // адаптер, появившийся до следующего вызова.
+                let grown = asked.max(size).saturating_add(asked / 4).saturating_add(1024);
+                if grown > LARGEST {
+                    return Err(format!("GetAdaptersAddresses просит {asked} байт — не верю"));
+                }
+                size = grown;
+            }
+            232 => return Ok(None), // ERROR_NO_DATA: адаптеров нет
             code => return Err(format!("GetAdaptersAddresses вернул {code}")),
         }
     }
+    Err(format!("список адаптеров рос быстрее, чем читался: {ATTEMPTS} попыток"))
+}
+
+pub fn list() -> Result<Vec<Adapter>, String> {
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let buffer = read_list(|pointer, size| unsafe {
+        GetAdaptersAddresses(
+            AF_INET as u32,
+            flags,
+            std::ptr::null(),
+            pointer as *mut IP_ADAPTER_ADDRESSES_LH,
+            size,
+        )
+    })?;
+    let Some(buffer) = buffer else {
+        return Ok(Vec::new());
+    };
 
     let mut out = Vec::new();
     let mut cursor = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
@@ -152,7 +178,7 @@ unsafe fn first_ipv4(adapter: &IP_ADAPTER_ADDRESSES_LH) -> Option<Ipv4Addr> {
 
 #[cfg(test)]
 mod tests {
-    use super::Adapter;
+    use super::{read_list, Adapter, ATTEMPTS};
     use std::net::Ipv4Addr;
     use vpnsplit_core::InterfaceIndex;
 
@@ -181,5 +207,43 @@ mod tests {
     #[test]
     fn tap_looks_like_tunnel() {
         assert!(tap(true, None).looks_like_tunnel());
+    }
+
+    #[test]
+    fn list_retries_are_bounded() {
+        // Список «растёт» на каждом вызове — не бесконечный цикл, а ошибка.
+        let mut calls = 0;
+        let result = read_list(|_, size| {
+            calls += 1;
+            *size += 4096;
+            111
+        });
+        assert!(result.is_err());
+        assert!(calls <= ATTEMPTS);
+        // Запредельный размер не выделяется.
+        assert!(read_list(|_, size| {
+            *size = u32::MAX;
+            111
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn list_grows_once_and_reads() {
+        let mut calls = 0;
+        let result = read_list(|_, size| {
+            calls += 1;
+            if *size < 40_000 {
+                *size = 40_000;
+                111
+            } else {
+                0
+            }
+        });
+        let buffer = result.expect("читается").expect("не пусто");
+        assert!(buffer.len() * 8 >= 40_000);
+        assert_eq!(calls, 2);
+        assert!(read_list(|_, _| 232).unwrap().is_none());
+        assert!(read_list(|_, _| 5).is_err());
     }
 }

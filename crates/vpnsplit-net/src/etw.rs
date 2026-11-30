@@ -31,8 +31,10 @@
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND};
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, EnableTraceEx2, FlushTraceW, OpenTraceW, ProcessTrace, StartTraceW,
     CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD,
@@ -219,22 +221,175 @@ pub struct Raw<'a> {
 
 type RawSink = Box<dyn Fn(Raw) + Send + Sync>;
 
+/// Кому сказать, что сеанс кончился сам и что с ним стало (`Trace::on_trouble`):
+/// строка для журнала и работает ли сеанс снова.
+type Trouble = Box<dyn Fn(&str, bool) + Send + Sync>;
+
 /// Сеанс ETW на один провайдер. Пока объект жив, обработчик вызывается; при
 /// уничтожении сеанс останавливается и поток разбора завершается.
 ///
 /// Разбор событий сюда не входит намеренно: он у каждого провайдера свой, а
 /// возня с сеансом, трассой и потоком — одна и та же, и повторять её для
 /// второго провайдера было бы копированием сотни строк.
+///
+/// Сеанс могут остановить и снаружи (`logman stop`, другая программа,
+/// заняв имя, переполнение у системы). Раньше `ProcessTrace` тогда просто
+/// возвращался, поток кончался молча, а служба продолжала жить без событий
+/// о процессах — правила «и всё, что оно запускает» переставали работать.
+/// Теперь поток говорит об этом (`on_trouble`) и заводит сеанс заново с
+/// растущей паузой (`restart_pause`).
 pub struct Trace {
-    session: CONTROLTRACE_HANDLE,
-    trace: PROCESSTRACE_HANDLE,
+    shared: Arc<Session>,
     worker: Option<std::thread::JoinHandle<()>>,
     sink: *mut RawSink,
     name: Vec<u16>,
 }
 
+/// Что поток разбора и владелец сеанса делят между собой: хэндлы (они
+/// меняются при перезапуске), флаг остановки и кому жаловаться.
+struct Session {
+    handles: Mutex<Handles>,
+    /// Будит поток, ждущий паузы перед перезапуском, — при остановке.
+    woken: Condvar,
+    trouble: Mutex<Option<Trouble>>,
+}
+
+struct Handles {
+    /// Сеанс и трасса, пока они есть. `None` — сеанс кончился, а новый
+    /// ещё не заведён.
+    live: Option<(CONTROLTRACE_HANDLE, PROCESSTRACE_HANDLE)>,
+    /// Владелец закрывает сеанс: поток уходит, ничего не перезапуская.
+    stopping: bool,
+}
+
 // Хэндлы сеанса — просто числа, обработчик Send + Sync.
 unsafe impl Send for Trace {}
+
+/// Пауза перед попыткой `attempt` (с первой) завести сеанс заново. Первая —
+/// через секунду: разовая остановка не должна стоить долгой слепоты. Сеанс,
+/// который останавливают снова и снова, заводится всё реже: иначе две
+/// программы, отбирающие друг у друга одно имя, крутились бы без конца.
+fn restart_pause(attempt: u32) -> Duration {
+    const PAUSES: [u64; 5] = [1, 5, 15, 30, 60];
+    Duration::from_secs(PAUSES[(attempt.max(1) as usize - 1).min(PAUSES.len() - 1)])
+}
+
+/// Сеанс, проживший дольше этого, кончился «впервые»: счёт попыток
+/// перезапуска начинается заново.
+const TRACE_CALM: Duration = Duration::from_secs(60);
+
+/// Заводит сеанс, включает провайдер и открывает трассу для разбора.
+/// Сеанс с тем же именем, оставшийся от прошлого запуска, закрывается.
+fn open_session(
+    name: &[u16],
+    provider: &GUID,
+    keyword: u64,
+    tuning: Tuning,
+    sink: *mut RawSink,
+) -> Result<(CONTROLTRACE_HANDLE, PROCESSTRACE_HANDLE), String> {
+    let session = start_session(name, tuning)?;
+    let status = unsafe {
+        EnableTraceEx2(
+            session,
+            provider,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            LEVEL_INFORMATION,
+            keyword,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        stop_session(session, name);
+        return Err(format!("EnableTraceEx2 вернул {status}"));
+    }
+    let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
+    logfile.LoggerName = name.as_ptr() as *mut u16;
+    logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    logfile.Anonymous2.EventRecordCallback = Some(on_record);
+    logfile.Context = sink as *mut c_void;
+    let trace = unsafe { OpenTraceW(&mut logfile) };
+    if trace.Value == u64::MAX {
+        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        stop_session(session, name);
+        return Err(format!("OpenTraceW не удался (код {code})"));
+    }
+    Ok((session, trace))
+}
+
+/// Поток разбора: `ProcessTrace`, пока сеанс жив, и перезапуск сеанса,
+/// если он кончился не по нашей команде.
+fn keep_tracing(shared: &Session, name: &[u16], provider: GUID, keyword: u64, tuning: Tuning, sink: usize) {
+    let shown = String::from_utf16_lossy(&name[..name.len().saturating_sub(1)]);
+    let tell = |what: &str, working: bool| {
+        if let Some(trouble) = shared.trouble.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            trouble(what, working);
+        }
+    };
+    let mut attempt = 0u32;
+    loop {
+        let trace = shared.handles.lock().unwrap_or_else(|e| e.into_inner()).live.map(|(_, trace)| trace);
+        if let Some(trace) = trace {
+            let began = Instant::now();
+            let handles = [trace];
+            unsafe { ProcessTrace(handles.as_ptr(), 1, std::ptr::null(), std::ptr::null()) };
+            let mut held = shared.handles.lock().unwrap_or_else(|e| e.into_inner());
+            if held.stopping {
+                return;
+            }
+            // Кончился сам. Сеанс остановлен — трассу закрыть; сам сеанс по
+            // старому хэндлу не трогается: его номер мог уже достаться
+            // сеансу, заведённому заново под тем же именем.
+            if let Some((_, trace)) = held.live.take() {
+                unsafe { CloseTrace(trace) };
+            }
+            drop(held);
+            if began.elapsed() >= TRACE_CALM {
+                attempt = 0;
+            }
+            attempt += 1;
+            tell(
+                &format!(
+                    "сеанс ETW «{shown}» остановлен не нами — события не приходят; завожу заново через {} с",
+                    restart_pause(attempt).as_secs()
+                ),
+                false,
+            );
+        } else {
+            attempt += 1;
+        }
+        // Пауза — с пробуждением на остановку.
+        let until = Instant::now() + restart_pause(attempt);
+        let mut held = shared.handles.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if held.stopping {
+                return;
+            }
+            let Some(left) = until.checked_duration_since(Instant::now()) else { break };
+            held = shared.woken.wait_timeout(held, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        // Под замком: владелец, закрывающий сеанс, должен увидеть либо
+        // старое (ничего), либо новое — и закрыть его.
+        match open_session(name, &provider, keyword, tuning, sink as *mut RawSink) {
+            Ok(live) => {
+                held.live = Some(live);
+                drop(held);
+                tell(&format!("сеанс ETW «{shown}» заведён заново"), true);
+            }
+            Err(e) => {
+                drop(held);
+                tell(
+                    &format!(
+                        "сеанс ETW «{shown}» заново не завёлся ({e}); следующая попытка через {} с",
+                        restart_pause(attempt + 1).as_secs()
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+}
 
 impl Trace {
     pub fn start(
@@ -254,64 +409,55 @@ impl Trace {
         on_event: impl Fn(Raw) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let name = wide(session_name);
-        let session = start_session(&name, tuning)?;
-
-        let status = unsafe {
-            EnableTraceEx2(
-                session,
-                provider,
-                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                LEVEL_INFORMATION,
-                keyword,
-                0,
-                0,
-                std::ptr::null(),
-            )
-        };
-        if status != ERROR_SUCCESS {
-            stop_session(session, &name);
-            return Err(format!("EnableTraceEx2 вернул {status}"));
-        }
-
         let sink: *mut RawSink = Box::into_raw(Box::new(Box::new(on_event)));
-        let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
-        logfile.LoggerName = name.as_ptr() as *mut u16;
-        logfile.Anonymous1.ProcessTraceMode =
-            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-        logfile.Anonymous2.EventRecordCallback = Some(on_record);
-        logfile.Context = sink as *mut c_void;
-
-        let trace = unsafe { OpenTraceW(&mut logfile) };
-        if trace.Value == u64::MAX {
-            let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-            stop_session(session, &name);
-            unsafe { drop(Box::from_raw(sink)) };
-            return Err(format!("OpenTraceW не удался (код {code})"));
-        }
+        let live = match open_session(&name, provider, keyword, tuning, sink) {
+            Ok(live) => live,
+            Err(e) => {
+                unsafe { drop(Box::from_raw(sink)) };
+                return Err(e);
+            }
+        };
 
         // Объект собирается до запуска потока: если поток не заведётся, его
         // Drop остановит сеанс, закроет трассу и освободит обработчик. Иначе
         // сеанс — объект ядра — пережил бы и службу, заняв один из 64 слотов.
-        let mut started = Trace { session, trace, worker: None, sink, name };
+        let shared = Arc::new(Session {
+            handles: Mutex::new(Handles { live: Some(live), stopping: false }),
+            woken: Condvar::new(),
+            trouble: Mutex::new(None),
+        });
+        let mut started = Trace { shared: shared.clone(), worker: None, sink, name: name.clone() };
 
         // ProcessTrace блокируется до закрытия трассы — ему нужен свой поток.
+        // Обработчик живёт до `Drop`, а тот ждёт поток: указатель на него
+        // поток переживёт не может (передаётся числом — сам он не `Send`).
+        let provider = *provider;
+        let sink_address = sink as usize;
         let worker = std::thread::Builder::new()
             .name("etw".into())
-            .spawn(move || {
-                let handles = [trace];
-                unsafe { ProcessTrace(handles.as_ptr(), 1, std::ptr::null(), std::ptr::null()) };
-            })
+            .spawn(move || keep_tracing(&shared, &name, provider, keyword, tuning, sink_address))
             .map_err(|e| format!("не удалось запустить поток ETW: {e}"))?;
         started.worker = Some(worker);
 
         Ok(started)
     }
 
+    /// Кому говорить, что сеанс остановили снаружи и что с ним дальше:
+    /// строка для журнала и работает ли он снова (тогда событий, пришедших
+    /// в промежутке, уже не будет — их стоит восполнить по снимку).
+    /// Зовётся из потока разбора — долго в обработчике быть нельзя.
+    pub fn on_trouble(&self, trouble: impl Fn(&str, bool) + Send + Sync + 'static) {
+        *self.shared.trouble.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(trouble));
+    }
+
     /// Просит отдать накопленные события сейчас — по хэндлу сеанса.
     pub fn flush(&self) -> Result<(), u32> {
+        let Some((session, _)) = self.shared.handles.lock().unwrap_or_else(|e| e.into_inner()).live else {
+            // Сеанса сейчас нет — отдавать нечего.
+            return Err(ERROR_WMI_INSTANCE_NOT_FOUND);
+        };
         let mut properties = Properties::new();
-        let status =
-            unsafe { FlushTraceW(self.session, std::ptr::null(), &mut properties.props) };
+        let status = unsafe { FlushTraceW(session, std::ptr::null(), &mut properties.props) };
         if status == ERROR_SUCCESS {
             Ok(())
         } else {
@@ -360,16 +506,30 @@ impl ProcessWatcher {
     pub fn flush(&self) -> Result<(), u32> {
         self.trace.flush()
     }
+
+    /// См. `Trace::on_trouble`.
+    pub fn on_trouble(&self, trouble: impl Fn(&str, bool) + Send + Sync + 'static) {
+        self.trace.on_trouble(trouble);
+    }
 }
 
 impl Drop for Trace {
     fn drop(&mut self) {
-        // Сначала сеанс: после него новых событий не будет. Потом трасса —
-        // от этого ProcessTrace возвращается и поток заканчивается. И только
+        // Сначала флаг: поток, проснувшись, больше ничего не перезапускает.
+        // Потом сеанс: после него новых событий не будет. Потом трасса — от
+        // этого ProcessTrace возвращается и поток заканчивается. И только
         // когда поток присоединён, можно освобождать обработчик.
+        let live = {
+            let mut held = self.shared.handles.lock().unwrap_or_else(|e| e.into_inner());
+            held.stopping = true;
+            self.shared.woken.notify_all();
+            held.live
+        };
         let name = std::mem::take(&mut self.name);
-        stop_session(self.session, &name);
-        unsafe { CloseTrace(self.trace) };
+        if let Some((session, trace)) = live {
+            stop_session(session, &name);
+            unsafe { CloseTrace(trace) };
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -547,6 +707,14 @@ unsafe extern "system" fn on_record(record: *mut EVENT_RECORD) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Сеанс, который останавливают снова и снова, заводится всё реже, но
+    /// не реже раза в минуту.
+    #[test]
+    fn restarts_slow_down_and_then_hold() {
+        let pauses: Vec<u64> = (0..8).map(|attempt| restart_pause(attempt).as_secs()).collect();
+        assert_eq!(pauses, [1, 1, 5, 15, 30, 60, 60, 60]);
+    }
 
     #[test]
     fn pid_is_the_first_four_bytes() {

@@ -12,6 +12,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use crate::stall::Watch;
 use vpnsplit_core::{Event, Request, Response, PIPE_NAME};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
@@ -79,6 +81,8 @@ pub const MAX_LINE: usize = 1024 * 1024;
 
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const ERROR_PIPE_BUSY: u32 = 231;
+/// Клиент открыл экземпляр канала и закрыл его до `ConnectNamedPipe`.
+const ERROR_NO_DATA: u32 = 232;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 fn wide(text: &str) -> Vec<u16> {
@@ -101,6 +105,14 @@ impl Connection {
         let file = self.reader.get_mut();
         file.write_all(&line)?;
         file.flush()
+    }
+
+    /// Как `send`, но под сторожем потока и не дольше `limit`. Запись ждёт,
+    /// только когда собеседник не читает, — и такой собеседник не должен
+    /// держать поток вечно. Не уложилась — ошибка `TimedOut`, и в канале
+    /// может остаться оборванная строка: соединение после этого закрывают.
+    pub fn send_within<T: Serialize>(&mut self, watch: &Watch, limit: Duration, message: &T) -> std::io::Result<()> {
+        watch.guard(Some(limit), || self.send(message))
     }
 
     /// `Ok(None)` — собеседник закрыл канал. Строка длиннее `MAX_LINE` —
@@ -425,11 +437,6 @@ impl Server {
         Ok(Server { name: wide(name), descriptor, first: AtomicBool::new(true) })
     }
 
-    /// Ждёт следующего клиента. Блокируется, CPU не тратит.
-    pub fn accept(&self) -> Result<Connection, String> {
-        self.create_instance()?.wait()
-    }
-
     /// Создаёт экземпляр канала, не дожидаясь клиента. Первый вызов падает,
     /// если канал с таким именем уже существует, — значит, служба запущена
     /// или кто-то выдаёт себя за неё.
@@ -470,17 +477,24 @@ pub struct Instance {
 }
 
 impl Instance {
-    pub fn wait(self) -> Result<Connection, String> {
+    /// Ждёт клиента. `Ok(None)` — клиент открыл канал и закрыл его раньше,
+    /// чем сервер дошёл до ожидания (ERROR_NO_DATA): это штатно — так
+    /// поступает, например, `connect`, когда проверка владельца не прошла, —
+    /// и не повод ни для журнала, ни для паузы. Экземпляр при этом
+    /// отработал своё и закрывается; сервер заводит следующий.
+    pub fn wait(self) -> Result<Option<Connection>, String> {
         let handle = std::os::windows::io::AsRawHandle::as_raw_handle(&self.file);
         let connected = unsafe { ConnectNamedPipe(handle as _, std::ptr::null_mut()) };
         if connected == 0 {
             let code = unsafe { GetLastError() };
-            // Клиент успел подключиться между созданием и ожиданием — это успех.
-            if code != ERROR_PIPE_CONNECTED {
-                return Err(format!("ConnectNamedPipe не удался (код {code})"));
+            match code {
+                // Клиент успел подключиться между созданием и ожиданием — это успех.
+                ERROR_PIPE_CONNECTED => {}
+                ERROR_NO_DATA => return Ok(None),
+                _ => return Err(format!("ConnectNamedPipe не удался (код {code})")),
             }
         }
-        Ok(Connection::new(self.file))
+        Ok(Some(Connection::new(self.file)))
     }
 }
 
@@ -537,21 +551,113 @@ pub fn connect() -> std::io::Result<Connection> {
     Err(std::io::Error::new(std::io::ErrorKind::NotFound, "служба vpnsplit не отвечает"))
 }
 
-/// Один запрос — один ответ.
+/// Сколько клиент ждёт ответа на обычный запрос. Служба отвечает на них за
+/// доли секунды; самые долгие — правка списка (пересмотр запретов и
+/// перехвата) и забытое подключение (остановка OpenVPN, до 8 с) — всё равно
+/// укладываются с большим запасом. Без срока зависшая служба держала бы
+/// лончер, окно и консоль вечно, а ярлык `--run` оставлял бы невидимый
+/// процесс.
+pub const ANSWER_LIMIT: Duration = Duration::from_secs(30);
+
+/// Подписка: срок только на ответ «принято». События потом приходят когда
+/// угодно — на тихой машине их не бывает часами.
+const SUBSCRIBE_LIMIT: Duration = Duration::from_secs(15);
+
+/// Срок ответа на этот запрос. Проверки и опыты отвечают, когда кончатся,
+/// поэтому к обычному сроку прибавляется их длительность — с теми же
+/// пределами, что ставит служба (`daemon::handle`): попросить больше
+/// нельзя, служба урежет.
+pub fn answer_limit(request: &Request) -> Duration {
+    let seconds = |asked: &u32, most: u32| u64::from((*asked).clamp(1, most));
+    let extra = match request {
+        Request::ProbeDivert { seconds: asked }
+        | Request::ProbeFlows { seconds: asked }
+        | Request::Reroute { seconds: asked, .. } => seconds(asked, 60),
+        Request::ProbeDns { seconds: asked } | Request::ProbeDnsRace { seconds: asked } => seconds(asked, 120),
+        Request::PathB { seconds: asked, .. } | Request::ProbeUdp { seconds: asked } => seconds(asked, 300),
+        // Круг — несколько настроек по пустому процессу на каждую, до
+        // полутора секунд ожидания и паузы между ними: с запасом 30 с.
+        Request::ProbeFlush { rounds } => seconds(rounds, 20) * 30,
+        // Проверка держит запрет `CHECK_SECONDS` (12 с) и только потом
+        // отвечает.
+        Request::CheckKillswitch(_) => 15,
+        Request::GetStatus
+        | Request::GetPolicy
+        | Request::SetPolicy(_)
+        | Request::Subscribe
+        | Request::SetVpnConfig { .. }
+        | Request::ClearVpnConfig { .. }
+        | Request::ConnectVpn { .. }
+        | Request::VpnAction { .. }
+        | Request::SetVpnLogin { .. }
+        | Request::CheckUpdate
+        | Request::SetAutoUpdate { .. }
+        | Request::CheckNoTunnel { .. }
+        | Request::MoveToTunnel { .. } => 0,
+    };
+    ANSWER_LIMIT + Duration::from_secs(extra)
+}
+
+/// Ошибка «служба не ответила в срок» — словами, по которым ясно, что
+/// случилось; прочие ошибки — как есть.
+fn overdue(error: std::io::Error, limit: Duration) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("служба vpnsplit не ответила за {} с", limit.as_secs()),
+        )
+    } else {
+        error
+    }
+}
+
+/// Запрос и ответ под сторожем: всё вместе — не дольше `limit`. Сторож не
+/// завёлся (нет памяти на поток) — разговор идёт без срока, как раньше:
+/// отказать в запросе из-за этого хуже.
+fn exchange<T: DeserializeOwned>(
+    connection: &mut Connection,
+    request: &Request,
+    limit: Duration,
+) -> std::io::Result<Option<T>> {
+    let watch = Watch::this_thread().ok();
+    let deadline = Instant::now() + limit;
+    let guarded = |io: &mut dyn FnMut() -> std::io::Result<()>| -> std::io::Result<()> {
+        match &watch {
+            Some(watch) => watch.guard(Some(deadline.saturating_duration_since(Instant::now())), io),
+            None => io(),
+        }
+    };
+    guarded(&mut || connection.send(request)).map_err(|e| overdue(e, limit))?;
+    let mut answer = None;
+    guarded(&mut || {
+        answer = connection.receive::<T>()?;
+        Ok(())
+    })
+    .map_err(|e| overdue(e, limit))?;
+    Ok(answer)
+}
+
+/// Один запрос — один ответ, в срок `answer_limit`.
 pub fn request(request: &Request) -> std::io::Result<Response> {
+    request_within(request, answer_limit(request))
+}
+
+/// Один запрос — один ответ, не дольше `limit` (вместе с отправкой).
+/// Не ответила в срок — ошибка `TimedOut`: для лончера это то же, что
+/// «службы нет».
+pub fn request_within(request: &Request, limit: Duration) -> std::io::Result<Response> {
     let mut connection = connect()?;
-    connection.send(request)?;
-    connection
-        .receive()?
+    exchange::<Response>(&mut connection, request, limit)?
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "служба закрыла канал"))
 }
 
 /// Подписка на события. Возвращает итератор, который блокируется до
 /// следующего события и заканчивается, когда служба закрывает канал.
+/// Срок есть только у ответа на саму подписку (`SUBSCRIBE_LIMIT`): чтение
+/// событий охраняет тот, кто читает (окно — своим сторожем).
 pub fn subscribe() -> std::io::Result<impl Iterator<Item = std::io::Result<Event>>> {
     let mut connection = connect()?;
-    connection.send(&Request::Subscribe)?;
-    match connection.receive::<Response>()? {
+    match exchange::<Response>(&mut connection, &Request::Subscribe, SUBSCRIBE_LIMIT)? {
         Some(Response::Ok) => {}
         other => {
             return Err(std::io::Error::other(format!("служба не приняла подписку: {other:?}")));
@@ -641,11 +747,11 @@ mod tests {
         };
         let first = server.create_instance().unwrap();
         let first_client = open().unwrap();
-        let _first = first.wait().unwrap();
+        let _first = first.wait().unwrap().unwrap();
 
         let second = server.create_instance().unwrap();
         let second_client = open().unwrap();
-        let mut second = second.wait().unwrap();
+        let mut second = second.wait().unwrap().unwrap();
         assert!(server_trusted(&second_client));
         let mut client = Connection::new(second_client);
         client.send(&Request::GetStatus).unwrap();
@@ -654,6 +760,55 @@ mod tests {
         drop(client);
         assert!(second.peer_gone());
         drop(first_client);
+    }
+
+    #[test]
+    fn a_client_that_opened_and_closed_is_not_an_error() {
+        let name = format!(r"\\.\pipe\vpnsplit-test-gone-{}", std::process::id());
+        let server = Server::named(&name).unwrap();
+        let instance = server.create_instance().unwrap();
+        let client = std::fs::OpenOptions::new()
+            .access_mode(GENERIC_READ | FILE_WRITE_DATA)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(&name)
+            .unwrap();
+        drop(client);
+        // ERROR_NO_DATA: соединения нет, но и ошибки, о которой стоит
+        // писать в журнал, тоже.
+        assert!(instance.wait().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_silent_server_does_not_hold_the_client_forever() {
+        let name = format!(r"\\.\pipe\vpnsplit-test-silent-{}", std::process::id());
+        let server = Server::named(&name).unwrap();
+        let instance = server.create_instance().unwrap();
+        let client = std::fs::OpenOptions::new()
+            .access_mode(GENERIC_READ | FILE_WRITE_DATA)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(&name)
+            .unwrap();
+        // Сервер принял соединение и молчит.
+        let _server = instance.wait().unwrap().unwrap();
+        let mut client = Connection::new(client);
+        let started = Instant::now();
+        let error = exchange::<Response>(&mut client, &Request::GetStatus, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("не ответила"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn long_requests_get_their_own_time_on_top() {
+        assert_eq!(answer_limit(&Request::GetStatus), ANSWER_LIMIT);
+        assert_eq!(answer_limit(&Request::ProbeDns { seconds: 10 }), ANSWER_LIMIT + Duration::from_secs(10));
+        // Больше, чем примет служба, — не ждём: она урежет так же.
+        assert_eq!(
+            answer_limit(&Request::PathB { target: "x".into(), seconds: 100_000 }),
+            ANSWER_LIMIT + Duration::from_secs(300)
+        );
+        assert_eq!(answer_limit(&Request::ProbeDivert { seconds: 0 }), ANSWER_LIMIT + Duration::from_secs(1));
+        assert!(answer_limit(&Request::ProbeFlush { rounds: 20 }) >= Duration::from_secs(600));
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod dns;
 pub mod etw;
 pub mod iface;
 pub mod ipv4;
+pub mod netpath;
 pub mod pipe;
 pub mod proc;
 pub mod routes;
