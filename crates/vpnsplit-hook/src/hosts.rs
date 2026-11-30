@@ -76,10 +76,19 @@ impl Table {
                 table.entries.push(Entry { start, len: name.len() as u8, address });
             }
         }
-        // Сортировка устойчивая: среди одинаковых имён первым остаётся то,
-        // что раньше в файле, — как у системы.
+        // Среди одинаковых имён первым остаётся то, что раньше в файле, —
+        // как у системы. Порядок в файле — это `start` (имена дописываются
+        // подряд), поэтому хватает неустойчивой сортировки по (имя, start):
+        // устойчивая заводила бы ещё буфер на половину записей, а на
+        // миллионе строк это лишние мегабайты в чужом процессе.
         let names = &table.names;
-        table.entries.sort_by(|a, b| a.name(names).cmp(b.name(names)));
+        table
+            .entries
+            .sort_unstable_by(|a, b| a.name(names).cmp(b.name(names)).then(a.start.cmp(&b.start)));
+        // Таблица живёт до следующей правки hosts, а запас от удвоений при
+        // росте — до половины её размера.
+        table.names.shrink_to_fit();
+        table.entries.shrink_to_fit();
         table
     }
 
@@ -203,10 +212,18 @@ pub fn current() -> Option<Arc<Table>> {
 
 /// `None` — файл не открылся или не прочитался.
 fn read(path: &PathBuf) -> Option<Table> {
-    let mut bytes = Vec::new();
     let file = std::fs::File::open(path).ok()?;
+    // Длина известна заранее: буфер сразу нужного размера, без удвоений при
+    // чтении (иначе на 30 МБ файла уходило бы до 64 МБ).
+    let expected = file.metadata().map(|m| m.len().min(MAX_FILE)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(expected as usize);
     file.take(MAX_FILE).read_to_end(&mut bytes).ok()?;
-    Some(Table::parse(&String::from_utf8_lossy(&bytes)))
+    // Обычно hosts — ASCII, и `from_utf8_lossy` не копирует текст.
+    let table = Table::parse(&String::from_utf8_lossy(&bytes));
+    // Сырой текст и возможная копия освобождаются до того, как вызывающий
+    // положит таблицу в кеш: в чужом процессе пик памяти — тоже память.
+    drop(bytes);
+    Some(table)
 }
 
 #[cfg(test)]
@@ -296,6 +313,29 @@ not-an-address broken.example.com
         let table = read(&file).expect("файл читается");
         let _ = std::fs::remove_file(&file);
         assert_eq!(table.lookup("blocked.example.com", V4), Hit::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+    }
+
+    #[test]
+    fn parsed_table_keeps_no_slack() {
+        let text: String = (0..1000).map(|i| format!("0.0.0.0 host{i}.example.com\n")).collect();
+        let table = Table::parse(&text);
+        assert_eq!(table.names.capacity(), table.names.len());
+        assert_eq!(table.entries.capacity(), table.entries.len());
+        assert_eq!(table.lookup("host999.example.com", V4), Hit::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+    }
+
+    #[test]
+    fn duplicates_keep_file_order_among_many() {
+        // Неустойчивая сортировка не должна переставлять одинаковые имена.
+        let mut text = String::new();
+        for i in 1..=200u8 {
+            text.push_str(&format!("10.0.0.{i} same.example.com other{i}.example.com\n"));
+        }
+        let table = Table::parse(&text);
+        assert_eq!(
+            table.lookup("same.example.com", V4),
+            Hit::Address(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+        );
     }
 
     #[test]

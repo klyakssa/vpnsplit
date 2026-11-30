@@ -1,5 +1,7 @@
 //! Перехваты: сокеты, имена и создание процессов.
 
+mod exasync;
+
 use crate::{dns, hosts, log, BOUND, IFINDEX, SELF_PATH};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
@@ -233,13 +235,28 @@ pub fn install(index: u32) -> u32 {
         IFINDEX.store(0, Ordering::SeqCst);
         return status::ENABLE_HOOK;
     }
+    // Свои хэндлы отмены асинхронных запросов раздаются, только когда
+    // перехват отмены действительно включён: иначе система получила бы
+    // хэндл, которого не знает, и отмена молча не сработала бы.
+    let cancel = proc_addr(ws2, c"GetAddrInfoExCancel");
     for (target, what) in optional {
         if unsafe { minhook::MinHook::enable_hook(target) }.is_err() {
-            log::write(&format!("{what}: перехват не включился — этот путь идёт мимо нас"));
+            if Some(target) == cancel {
+                log::write(CANCEL_LOST);
+            } else {
+                log::write(&format!("{what}: перехват не включился — этот путь идёт мимо нас"));
+            }
+        } else if Some(target) == cancel {
+            exasync::CANCEL_READY.store(true, Ordering::Release);
         }
     }
     status::OK
 }
+
+/// Не встал перехват `GetAddrInfoExCancel`. Это не утечка: свои хэндлы
+/// отмены тогда не раздаются, и асинхронный вызов решается синхронно.
+const CANCEL_LOST: &str =
+    "dns: отмена асинхронных запросов не перехвачена — асинхронный GetAddrInfoExW решается синхронно";
 
 /// Остальные способы разрешить имя: без них .NET (`GetAddrInfoExW`),
 /// старые программы (`gethostbyname`), `WSAConnectByName` и `DnsQuery_*`
@@ -292,6 +309,21 @@ fn install_names(ws2: *mut c_void, optional: &mut Vec<(*mut c_void, String)>) {
         (c"WSAConnectByNameA", hook_wsaconnectbynamea as *mut c_void, &ORIG_WSACONNECTBYNAMEA),
     ];
     hook_optional(ws2, "ws2_32", &names, optional);
+
+    // Отмена своих асинхронных запросов (`exasync`) — отдельно от путей к
+    // имени: без неё ничего не идёт мимо туннеля, асинхронный
+    // GetAddrInfoExW просто решается синхронно, как раньше.
+    match proc_addr(ws2, c"GetAddrInfoExCancel") {
+        Some(target) => {
+            let detour = exasync::hook_getaddrinfoexcancel as *mut c_void;
+            if unsafe { hook(target, detour, &exasync::ORIG_GETADDRINFOEXCANCEL) } {
+                optional.push((target, "dns: ws2_32!GetAddrInfoExCancel".to_owned()));
+            } else {
+                log::write(CANCEL_LOST);
+            }
+        }
+        None => log::write(CANCEL_LOST),
+    }
 
     // dnsapi грузим сами: так перехват стоит, даже если приложение подгрузит
     // её позже. Это системная библиотека, и при разрешении имён Winsock
@@ -425,6 +457,15 @@ unsafe extern "system" fn hook_create_process(
     ok
 }
 
+/// Срок внедрения в потомка — оба удалённых потока вместе. Всё это время
+/// стоит `CreateProcess` чужой программы (у браузера — поток, который
+/// заводит вкладки). Обычно внедрение занимает доли секунды, но машине под
+/// антивирусом (проверка DLL при каждой загрузке) нужны секунды, а потомок,
+/// не дождавшийся хуков, при поднятом туннеле ходит мимо VPN. Поэтому срок —
+/// как у лончера (`LAUNCH_LIMIT`): раньше 15 с давалось на каждый шаг, теперь
+/// столько же на оба вместе.
+const CHILD_INJECT_LIMIT: std::time::Duration = vpnsplit_inject::LAUNCH_LIMIT;
+
 /// Внедряет hook.dll в ребёнка. При неудаче ребёнок всё равно запускается:
 /// убить, например, процесс отрисовки браузера значит сломать браузер
 /// целиком. Это осознанный «отказ в открытую» — закрывается kill-switch'ем
@@ -435,7 +476,7 @@ fn attach_child(info: &PROCESS_INFORMATION) {
         log::write("потомки: свой путь неизвестен, внедрение невозможно");
         return;
     };
-    match vpnsplit_inject::inject(info.hProcess, dll, index) {
+    match vpnsplit_inject::inject_within(info.hProcess, dll, index, CHILD_INJECT_LIMIT) {
         Ok(()) => log::write(&format!("потомок pid {}: хуки установлены", info.dwProcessId)),
         Err(err) => log::write(&format!("потомок pid {}: НЕ внедрено — {err}", info.dwProcessId)),
     }
@@ -741,6 +782,14 @@ fn decide(host: Option<&str>, family: i32, flags: i32, use_hosts: bool) -> Plan 
     }
 }
 
+/// Возьмётся ли `decide` за это имя, а не отдаст его системе сразу. Без
+/// сети и без журнала: по этому асинхронный `GetAddrInfoExW` решает, нужен
+/// ли ему пул потоков (`exasync`).
+fn worth_resolving(host: Option<&str>, family: i32, flags: i32) -> bool {
+    IFINDEX.load(Ordering::Relaxed) != 0
+        && host.is_some_and(|host| tunnel_name(&ascii_dots(host), family, is_numeric(flags)).is_some())
+}
+
 /// Флаги для вызова оригинала с готовым адресом.
 fn numeric_flags(flags: i32) -> i32 {
     // Канонического имени у числа нет, а просьба его вернуть сделала бы
@@ -959,14 +1008,21 @@ fn ex_namespace_is_ours(namespace: u32) -> bool {
 }
 
 /// Асинхронный вызов (`lpOverlapped`, процедура завершения или событие в
-/// OVERLAPPED) завершается синхронно: ответ уже есть, и ждать нечего.
-/// Оригинал зовётся без OVERLAPPED, его результат лежит в `*ppResult`, а
-/// возвращается код завершения, а не `WSA_IO_PENDING`. Это законный путь
-/// API: Windows сама так отвечает, когда управляется без ожидания, и
-/// вызывающие обязаны его разбирать (так делают и пример Microsoft, и
-/// .NET). Процедуру завершения и событие при этом не трогаем: вызвать их
-/// вдобавок к синхронному ответу значило бы завершить запрос дважды, а
-/// .NET, например, освободил бы свой контекст два раза.
+/// OVERLAPPED) по-настоящему асинхронен: имя разрешается в пуле потоков, а
+/// вызывающий сразу получает `WSA_IO_PENDING` (см. `exasync`). Так
+/// разрешение через туннель (до нескольких секунд) не стоит в потоке,
+/// который ждать не собирался, и соблюдается `lpTimeout`.
+///
+/// Если асинхронно нельзя (не встал перехват `GetAddrInfoExCancel`, пул не
+/// принял задачу, расширенные подсказки, запросов слишком много), вызов
+/// завершается синхронно, как раньше: оригинал зовётся без OVERLAPPED, его
+/// результат лежит в `*ppResult`, а возвращается код завершения, а не
+/// `WSA_IO_PENDING`. Это законный путь API: Windows сама так отвечает,
+/// когда управляется без ожидания, и вызывающие обязаны его разбирать (так
+/// делают и пример Microsoft, и .NET). Процедуру завершения и событие при
+/// этом не трогаем: вызвать их вдобавок к синхронному ответу значило бы
+/// завершить запрос дважды, а .NET, например, освободил бы свой контекст
+/// два раза.
 ///
 /// Почему не отдаём асинхронный вызов оригиналу с подменённым адресом:
 /// строка адреса и копия подсказок живут на нашем стеке, а пережили бы
@@ -986,6 +1042,15 @@ unsafe extern "system" fn hook_getaddrinfoexw(
 ) -> i32 {
     let original: GetAddrInfoExWFn = std::mem::transmute(ORIG_GETADDRINFOEXW.load(Ordering::Acquire));
     let saved_error = GetLastError();
+    if !overlapped.is_null() {
+        let started = catch_unwind(AssertUnwindSafe(|| {
+            exasync::start(name, service, namespace, provider, hints, result, timeout, overlapped, routine, handle)
+        }))
+        .unwrap_or(None);
+        if let Some(pending) = started {
+            return pending;
+        }
+    }
     let plan = catch_unwind(AssertUnwindSafe(|| {
         if !ex_namespace_is_ours(namespace) {
             return Plan::PassThrough;
