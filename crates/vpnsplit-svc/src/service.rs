@@ -73,6 +73,12 @@ fn run_service() -> Result<(), String> {
                  приложения из списка останутся без сети до её запуска руками"
             )),
         }
+        // Так же и зависимость от BFE: у службы, установленной раньше, её нет.
+        match ensure_dependencies() {
+            Ok(false) => {}
+            Ok(true) => daemon.log("служба теперь запускается после службы BFE (движка фильтрации)"),
+            Err(e) => daemon.log(&format!("зависимость от службы BFE не записана ({e})")),
+        }
         report(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN, 0)
             .map_err(|e| e.to_string())?;
         // Главный поток службы спит до команды остановки.
@@ -135,6 +141,65 @@ pub fn ensure_recovery() -> Result<(), String> {
         .map_err(|e| format!("действия при сбое не записались: {e}"))
 }
 
+/// Службы, без которых наша не запускается: BFE — движок фильтрации, в нём
+/// живут и kill-switch, и разрешения «служба жива». Без зависимости Windows
+/// могла запустить нас раньше BFE (сеанс WFP тогда не открывается), а
+/// остановка BFE не трогала нас — и наш сеанс в ней умирал молча.
+const DEPENDENCIES: [&str; 1] = ["BFE"];
+
+/// Дописывает недостающие зависимости (`DEPENDENCIES`) к уже установленной
+/// службе, не трогая остальное. `Ok(true)` — дописано сейчас.
+///
+/// Не `change_config` из `windows-service`: тот переписывает всю настройку
+/// разом, в том числе командную строку, и собрал бы её заново из того, что
+/// прочитал, — с риском испортить кавычки. Здесь меняются только
+/// зависимости (`SERVICE_NO_CHANGE` для прочего).
+pub fn ensure_dependencies() -> Result<bool, String> {
+    use windows_service::service::ServiceDependency;
+    use windows_sys::Win32::System::Services::{ChangeServiceConfigW, SERVICE_NO_CHANGE};
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| format!("нет доступа к диспетчеру служб: {e}"))?;
+    let service = manager
+        .open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG)
+        .map_err(|e| format!("служба не открылась для настройки: {e}"))?;
+    let config = service.query_config().map_err(|e| format!("настройка службы не прочиталась: {e}"))?;
+    let mut names: Vec<OsString> = config.dependencies.iter().map(ServiceDependency::to_system_identifier).collect();
+    let missing: Vec<&str> = DEPENDENCIES
+        .into_iter()
+        .filter(|name| !names.iter().any(|known| known.to_string_lossy().eq_ignore_ascii_case(name)))
+        .collect();
+    if missing.is_empty() {
+        return Ok(false);
+    }
+    names.extend(missing.into_iter().map(OsString::from));
+    // Список через нули, с двумя нулями на конце.
+    let mut list: Vec<u16> = Vec::new();
+    for name in &names {
+        list.extend(std::os::windows::ffi::OsStrExt::encode_wide(name.as_os_str()));
+        list.push(0);
+    }
+    list.push(0);
+    let changed = unsafe {
+        ChangeServiceConfigW(
+            service.raw_handle() as _,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            list.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if changed == 0 {
+        return Err(format!("ChangeServiceConfigW: {}", std::io::Error::last_os_error()));
+    }
+    Ok(true)
+}
+
 pub fn install() -> Result<(), String> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
         .map_err(|e| admin_hint(format!("нет доступа к диспетчеру служб: {e}")))?;
@@ -147,7 +212,10 @@ pub fn install() -> Result<(), String> {
         error_control: ServiceErrorControl::Normal,
         executable_path: exe.clone(),
         launch_arguments: vec![OsString::from("service")],
-        dependencies: vec![],
+        dependencies: DEPENDENCIES
+            .into_iter()
+            .map(|name| windows_service::service::ServiceDependency::Service(OsString::from(name)))
+            .collect(),
         account_name: None, // LocalSystem
         account_password: None,
     };

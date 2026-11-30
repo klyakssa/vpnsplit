@@ -433,17 +433,39 @@ enum Place {
     Idle,
 }
 
+/// Что видно о сети: адаптеры, туннель «какой найдётся» и маршрут наружу.
+/// Собирается системными вызовами — без замков движка (см.
+/// `Engine::network_changed`): под замком дорожек он только применяется.
+struct Sight {
+    adapters: Vec<iface::Adapter>,
+    auto: Option<Ipv4Addr>,
+    route: Option<routes::Route>,
+}
+
+impl Sight {
+    fn take() -> Sight {
+        Sight {
+            adapters: iface::list().unwrap_or_default(),
+            auto: iface::find_tunnel(None).ok().and_then(|adapter| adapter.ipv4),
+            route: routes::best_route(Ipv4Addr::new(1, 1, 1, 1)),
+        }
+    }
+}
+
 impl Place {
     /// Заодно пересчитывает дорожки: у каждого правила свой туннель, и
     /// адреса их меняются вместе с сетью. В самом положении остаётся
     /// туннель «на всякий случай» — для того, о чём неизвестно, чьё оно.
     fn look(lanes: &mut Lanes) -> Place {
-        let adapters = iface::list().unwrap_or_default();
-        let auto = iface::find_tunnel(None).ok().and_then(|adapter| adapter.ipv4);
-        lanes.resolve(auto, |name| {
-            adapters.iter().find(|a| a.name == name && a.usable()).and_then(|a| a.ipv4)
+        Place::of(lanes, &Sight::take())
+    }
+
+    /// То же по уже собранному (`Sight`): без системных вызовов.
+    fn of(lanes: &mut Lanes, sight: &Sight) -> Place {
+        lanes.resolve(sight.auto, |name| {
+            sight.adapters.iter().find(|a| a.name == name && a.usable()).and_then(|a| a.ipv4)
         });
-        match (routes::best_route(Ipv4Addr::new(1, 1, 1, 1)), lanes.fallback()) {
+        match (sight.route, lanes.fallback()) {
             (None, _) => Place::Idle,
             (Some(home), Some(_)) if lanes.is_tunnel(home.source) => Place::Idle,
             (Some(home), Some(tunnel)) => Place::Rewrite { home, tunnel },
@@ -582,6 +604,11 @@ pub struct Stats {
     /// Пакетов наших приложений, выпущенных напрямую, пока вести их было
     /// некуда: так велит правило со снятым «блокировать, если не через VPN».
     pub bypassed: usize,
+    /// Неудачных приёмов с ручек перехвата (кроме штатного конца при
+    /// остановке). Каждый — пауза, пока пакеты ждут в очереди.
+    pub recv_failures: usize,
+    /// Пакетов, на разборе которых случилась паника. Каждый выброшен.
+    pub packet_panics: usize,
 }
 
 /// Что процесс (или все процессы правила) делал в сети — и что из этого
@@ -749,10 +776,20 @@ pub struct Engine {
     /// Домашний адрес и адрес туннеля — или их отсутствие.
     place: Mutex<Place>,
     /// Дорожки: какое правило в какой туннель. Замок берётся после
-    /// `inner` и никогда — до него.
+    /// `inner` и никогда — до него. Под ним не делается системных вызовов:
+    /// его на каждый пакет спрашивают потоки перехвата.
     lanes: Mutex<Lanes>,
+    /// Пересмотры положения (`network_changed`) — по одному за раз. Берётся
+    /// первым и сам по себе; потоки перехвата его не берут.
+    look_serial: Mutex<()>,
     inner: Mutex<Inner>,
     dynamic: Mutex<Option<Arc<divert::Handle>>>,
+    /// Сигнал потоку пакетов: в `dynamic` или `dynamic_retired` появилась
+    /// ручка, или движок останавливается (см. `next_handle`, `wake`). Замок
+    /// `dynamic_retired` берётся под замком `dynamic` (ждущий в
+    /// `next_handle`), обратного порядка нигде нет; так же у `udp_in` и
+    /// `udp_in_retired`.
+    dynamic_changed: Condvar,
     /// Заменённые динамические ручки, чьи очереди ещё не дочитаны. Поток
     /// пакетов держит только ту, что читает сейчас; при двух перестройках
     /// подряд промежуточную ручку иначе не держал бы никто, и пакеты из её
@@ -780,6 +817,8 @@ pub struct Engine {
     /// поэтому она переоткрывается, когда адрес меняется, и её нет вовсе,
     /// пока нет туннеля.
     udp_in: Mutex<Option<Arc<divert::Handle>>>,
+    /// То же, что `dynamic_changed`, для ручек ответов UDP.
+    udp_in_changed: Condvar,
     /// Заменённые ручки ответов UDP, чьи очереди ещё не дочитаны (см.
     /// `dynamic_retired`).
     udp_in_retired: Mutex<std::collections::VecDeque<Arc<divert::Handle>>>,
@@ -787,6 +826,29 @@ pub struct Engine {
     live: Mutex<Option<Live>>,
     stats: Mutex<Stats>,
     stop: AtomicBool,
+    /// Сигнал потоку чистки об остановке: между проходами он ждёт на нём, а
+    /// не спит отрезками (см. `tidy_loop`). Под замком — ничего.
+    tidy_lock: Mutex<()>,
+    tidy_wake: Condvar,
+    /// Сколько раз не открылась новая ручка (динамическая или ответов UDP) —
+    /// для частоты строк журнала (`opening_failed`): перестройки идут на
+    /// каждое соединение, и без предела сбой драйвера дал бы строку на
+    /// каждое.
+    open_failures: std::sync::atomic::AtomicU64,
+    /// Поток перехвата вышел без команды (`broke`). Ручки сломавшегося
+    /// потока закрыты, новых динамических ручек и ручек ответов UDP движок
+    /// больше не открывает: читать их было бы некому. Дальше движок
+    /// пересоздаёт служба (`on_broken`).
+    broken: AtomicBool,
+    /// Кому сообщить о поломке (`set_on_broken`). У движка без него поломка
+    /// только пишется в журнал.
+    on_broken: std::sync::OnceLock<Breakdown>,
+    /// Доклад службе о поломке (`broke`) — от флага до возврата `on_broken`.
+    /// Второй сломавшийся поток ждёт здесь, пока служба не поставит запреты,
+    /// и только потом отпускает свои ручки. Берётся сам по себе, из
+    /// сломавшегося потока, когда других замков движка он не держит; под
+    /// ним зовётся `on_broken` (см. `Breakdown` — чего в нём нельзя).
+    breakdown: Mutex<()>,
     /// Публичный сервер имён, которому мы переадресуем запросы. Тот же, что
     /// у хука в пути A (Этап 8): у туннеля своего DNS нет.
     resolver: Ipv4Addr,
@@ -826,7 +888,7 @@ pub struct Engine {
     ///
     /// Замок берётся только сам по себе или после `inner`, `settled` и
     /// `name_verdicts`, никогда — перед ними.
-    stopped_recently: Mutex<std::collections::HashMap<u32, Instant>>,
+    stopped_recently: Mutex<std::collections::HashMap<u32, Stopped>>,
     /// Кого чистка не нашла в прошлом снимке (см. `flows::Absence`).
     /// Замок берётся только сам по себе или после `settled`, никогда —
     /// перед другими.
@@ -914,6 +976,113 @@ const PASSED_MEMORY: usize = 256;
 /// спрашивают и после его смерти.
 const STOPPED_MEMORY: Duration = Duration::from_secs(30);
 
+/// Запись о завершившемся процессе (`stopped_recently`).
+#[derive(Clone, Debug)]
+struct Stopped {
+    /// Когда обработано событие о завершении.
+    at: Instant,
+    /// Был ли он нашим к этому моменту. О заказчике имени спрашивают и после
+    /// его смерти — служба кеша переспрашивает его имя секундами, — а
+    /// родословная о нём уже ничего не помнит: без этой отметки решать
+    /// пришлось бы заново, снимком и ожиданием события о запуске, которого
+    /// уже не будет.
+    ///
+    /// Ставится под замком `inner` вместе со снятием из родословной (см.
+    /// `on_process_stopped`): кто читает запись, а потом родословную, не
+    /// застанет его ни там, ни тут.
+    ours: bool,
+    /// Его правило, если был нашим. Имя, переспрошенное за мёртвого, должно
+    /// уйти в туннель и к серверу имён его правила, а родословная правила
+    /// уже не помнит.
+    rule: Option<Arc<str>>,
+    /// Ждали ли уже события о запуске для мёртвого процесса с этим номером
+    /// (см. `worth_waiting`).
+    awaited: bool,
+}
+
+/// Наш ли заказчик имени, чьё завершение недавно обработано, — без снимка
+/// системы и без ожидания событий. `None` — решить так нельзя, и его надо
+/// судить как обычно (`belongs`): номер уже у нового, работающего процесса,
+/// о запуске которого мы ещё не слышали, — или процесса нет, но события о
+/// запуске для номера ещё не ждали (см. `worth_waiting`).
+///
+/// При сомнении — «наш» (см. `name_owner`): если прежний хозяин номера был
+/// нашим, его имя уходит в туннель, даже когда номер уже занят.
+/// `running` спрашивает систему и зовётся, только если без него не решить.
+fn stopped_verdict(
+    stopped: &Stopped,
+    in_family: bool,
+    running: impl FnOnce() -> bool,
+) -> Option<bool> {
+    if stopped.ours || in_family {
+        return Some(true);
+    }
+    if !stopped.awaited || running() { None } else { Some(false) }
+}
+
+/// Ждать ли события о запуске процесса, который не наш ни сам по себе, ни
+/// по живым родителям. `stopped` — запись о недавнем завершении процесса с
+/// этим номером, если есть.
+///
+/// Номер, чьё завершение уже обработано, при этом процесса с ним нет, —
+/// чаще всего вопрос о мёртвом прежнем хозяине: о заказчике имени, который
+/// спросил и вышел, или о соединении, дошедшем до нас позже конца своего
+/// процесса. События о его запуске не будет, и каждое ожидание —
+/// `START_PATIENCE` впустую, а на имени — для всего DNS машины, потому что
+/// поток имён один.
+///
+/// Но так же выглядит и новый хозяин номера — ребёнок запускателя из
+/// списка, — успевший соединиться и выйти раньше, чем дошло событие о его
+/// запуске: Windows раздаёт номера заново за секунды. Отличить их нечем,
+/// поэтому ждём один раз на запись: если событие было в пути, оно за это
+/// время приходит и стирает запись, а нет — дальше мёртвого не ждём.
+/// Остаётся щель: ещё один такой же новый хозяин того же номера в те же
+/// `STOPPED_MEMORY` будет сочтён чужим без ожидания.
+///
+/// Работающий процесс с недавно освобождённым номером — новый хозяин, о
+/// запуске которого мы ещё не слышали, ровно тот случай, ради которого
+/// ожидание есть. Его ждём (один раз — см. `await_start_event`).
+fn worth_waiting(stopped: Option<&Stopped>, running: impl FnOnce() -> bool) -> bool {
+    match stopped {
+        Some(stopped) if stopped.awaited => running(),
+        _ => true,
+    }
+}
+
+/// Решения «наш ли» в пределах одного запроса имени.
+///
+/// Мёртвого заказчика `name_verdict` не запоминает (см. `Stopped`), и без
+/// этой памяти цикл ожидания в `name_owner` судил бы его на каждом круге
+/// заново. Здесь же копится время, ушедшее на решения: в срок ожидания
+/// события оно не засчитывается, но только один раз на заказчика.
+#[derive(Default)]
+struct Judged {
+    known: std::collections::HashMap<u32, bool>,
+    took: Duration,
+}
+
+impl Judged {
+    /// Первый наш из заказчиков. Каждого судит не больше раза.
+    fn first_ours(&mut self, askers: &[u32], mut judge: impl FnMut(u32) -> bool) -> Option<u32> {
+        for &pid in askers {
+            let ours = match self.known.get(&pid) {
+                Some(&ours) => ours,
+                None => {
+                    let judging = Instant::now();
+                    let ours = judge(pid);
+                    self.took += judging.elapsed();
+                    self.known.insert(pid, ours);
+                    ours
+                }
+            };
+            if ours {
+                return Some(pid);
+            }
+        }
+        None
+    }
+}
+
 /// Как часто чистить устаревшее: умерших членов родословной, о чьём
 /// завершении событие потерялось, потоки без события закрытия и прочие
 /// записи о мёртвых номерах.
@@ -940,15 +1109,244 @@ fn retire(retired: &Mutex<std::collections::VecDeque<Arc<divert::Handle>>>, old:
 }
 
 /// Какую ручку читать дальше: сначала заменённые, по порядку замены, — их
-/// очереди надо дочитать и вернуть в сеть, — потом нынешнюю.
+/// очереди надо дочитать и вернуть в сеть, — потом нынешнюю. Если нет ни
+/// той, ни другой, ждёт, пока ручка появится (`wake`) или движок
+/// остановят (`stopping`, тогда `None`).
+///
+/// Раньше поток пакетов в это время спал по 20 мс и смотрел снова — 50 раз
+/// в секунду всё время, пока туннеля нет или уводить нечего. Ожидание
+/// по-прежнему с пределом (`HANDLE_WAIT`): пропущенный сигнал стоил бы не
+/// вечного простоя, а самое большее этой паузы.
+///
+/// Замок очереди заменённых берётся под замком ячейки: ставящий ручку и
+/// будящий (`wake`) берёт замок ячейки, так что сигнал не может прийти
+/// между проверкой и ожиданием. Обратного порядка нигде нет.
 fn next_handle(
     retired: &Mutex<std::collections::VecDeque<Arc<divert::Handle>>>,
     slot: &Mutex<Option<Arc<divert::Handle>>>,
+    changed: &Condvar,
+    stopping: impl Fn() -> bool,
 ) -> Option<Arc<divert::Handle>> {
-    if let Some(old) = retired.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
-        return Some(old);
+    let mut current = slot.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if stopping() {
+            return None;
+        }
+        if let Some(old) = retired.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
+            return Some(old);
+        }
+        if let Some(handle) = current.as_ref() {
+            return Some(handle.clone());
+        }
+        current = changed.wait_timeout(current, HANDLE_WAIT).unwrap_or_else(|e| e.into_inner()).0;
     }
-    slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Самое долгое ожидание ручки в `next_handle` без сигнала.
+const HANDLE_WAIT: Duration = Duration::from_secs(1);
+
+/// Разбудить ждущего ручку (`next_handle`): в ячейке или в очереди
+/// заменённых что-то появилось, или движок останавливается.
+fn wake(slot: &Mutex<Option<Arc<divert::Handle>>>, changed: &Condvar) {
+    let _held = slot.lock().unwrap_or_else(|e| e.into_inner());
+    changed.notify_all();
+}
+
+/// Код приёма WinDivert «очередь кончилась»: ручке закрыли приём, и всё,
+/// что было в её очереди, уже прочитано. При остановке это штатный конец.
+const ERROR_NO_DATA: u32 = 232;
+
+/// Сколько неудач приёма подряд терпеть на одной ручке, прежде чем счесть
+/// её сломанной. Паузы между попытками растут (`recv_pause`), всего выходит
+/// около секунды: дольше держать перехват без читателя нельзя — пока он
+/// стоит, у всей машины нет новых соединений, DNS или UDP.
+const RECV_FAILURES_MAX: u32 = 8;
+
+/// Сколько пакетов подряд может уронить разбор (паника), прежде чем поток
+/// сдастся. Паника на одном странном пакете — не повод перезапускать
+/// перехват; паника на каждом значит, что поток не работает, а выброшенные
+/// пакеты — это вся машина без сети.
+const PANICS_IN_ROW_MAX: u32 = 32;
+
+/// Кому сообщать, что перехват сломался: поток перехвата вышел без команды
+/// остановиться. Получает имя потока и причину. Зовётся из самого
+/// сломавшегося потока, до того, как отпущены его ручки (`Engine::broke`),
+/// и без замков движка. Остановка движка ждёт и этот поток, поэтому ждать в
+/// нём нельзя ничего, что держит останавливающий (у службы —
+/// `engine_serial`), и ничего долгого сверх того, что должно случиться до
+/// отпускания ручек (запреты WFP); перезапуск — в своём потоке.
+pub type Breakdown = Box<dyn Fn(&str) + Send + Sync>;
+
+/// Как кончился поток перехвата.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    /// Остановили: это штатно.
+    Stopped,
+    /// Сам — ручка сломана или разбор падает на каждом пакете.
+    Broken(String),
+}
+
+/// Что делать после неудачного приёма с ручки.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterRecv {
+    /// Движок останавливается — выходить.
+    Stop,
+    /// Выждать и попробовать снова.
+    Retry(Duration),
+    /// Ручка не работает: поток сдаётся, движок пересоздаётся.
+    GiveUp,
+}
+
+/// Решение после неудачного приёма. `failures` — сколько неудач подряд,
+/// считая эту.
+///
+/// Код 232 без остановки — приём закрыли не мы: из такой ручки больше ничего
+/// не придёт, и повторять незачем.
+fn after_recv_error(code: u32, stopping: bool, failures: u32) -> AfterRecv {
+    if stopping {
+        return AfterRecv::Stop;
+    }
+    if code == ERROR_NO_DATA || failures >= RECV_FAILURES_MAX {
+        return AfterRecv::GiveUp;
+    }
+    AfterRecv::Retry(recv_pause(failures))
+}
+
+/// Пауза перед новой попыткой приёма: 10 мс, дальше вдвое, не больше
+/// полсекунды. Крутиться без паузы на сломанной ручке — это ядро процессора
+/// и журнал, растущий на глазах.
+fn recv_pause(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(6);
+    Duration::from_millis((10u64 << shift).min(500))
+}
+
+/// Писать ли в журнал о сбое с этим номером (с первого). Первые три — все,
+/// дальше только 4-й, 8-й, 16-й…: сбой на каждом пакете иначе забил бы
+/// журнал за минуты, а видеть, что он продолжается, всё равно надо.
+pub(crate) fn worth_logging(count: u64) -> bool {
+    count <= 3 || count.is_power_of_two()
+}
+
+thread_local! {
+    /// Сколько пакетов этого потока уже уронило разбор — пока поток внутри
+    /// разбора под защитой (`Receiving::guard`), иначе `None`. По нему
+    /// обработчик паник службы решает, писать ли её в журнал (`panic_muted`).
+    static PACKET_PANICS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Промолчать ли о панике обработчику паник службы. Да — если она случилась
+/// при разборе пакета и о такой же в этом потоке уже сказано достаточно (см.
+/// `worth_logging`): строка на каждый пакет — это журнал, растущий без
+/// предела. Свою строку о выброшенном пакете пишет `Receiving::guard`.
+pub fn panic_muted() -> bool {
+    PACKET_PANICS.with(|cell| cell.get().is_some_and(|count| !worth_logging(count + 1)))
+}
+
+/// Текст паники — для журнала.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "без текста".to_owned())
+}
+
+/// Приём одного потока перехвата: неудачи приёма подряд и паники разбора.
+///
+/// Раньше поток выходил на первой же ошибке приёма — молча, а ручка
+/// оставалась открытой до остановки движка: всё, что она перехватывает,
+/// исчезало из сети машины. Паника в разборе делала то же самое.
+struct Receiving {
+    name: &'static str,
+    /// Неудач приёма подряд.
+    failures: u32,
+    /// Неудач приёма за жизнь потока — для частоты строк журнала.
+    failures_total: u64,
+    /// Паник разбора подряд и за жизнь потока.
+    panics_in_row: u32,
+    panics_total: u64,
+}
+
+impl Receiving {
+    fn new(name: &'static str) -> Self {
+        Receiving { name, failures: 0, failures_total: 0, panics_in_row: 0, panics_total: 0 }
+    }
+
+    /// Приём удался.
+    fn received(&mut self) {
+        self.failures = 0;
+    }
+
+    /// Приём не удался. `None` — пауза выдержана, можно пробовать снова.
+    fn failed(&mut self, engine: &Engine, code: u32) -> Option<Ended> {
+        self.failures += 1;
+        match after_recv_error(code, engine.stopping(), self.failures) {
+            AfterRecv::Stop => Some(Ended::Stopped),
+            AfterRecv::GiveUp if code == ERROR_NO_DATA => {
+                Some(Ended::Broken("приём с ручки закрыт без команды остановиться".to_owned()))
+            }
+            AfterRecv::GiveUp => Some(Ended::Broken(format!(
+                "приём с ручки не удался {} раз подряд, последний раз с кодом {code}",
+                self.failures
+            ))),
+            AfterRecv::Retry(pause) => {
+                self.failures_total += 1;
+                engine.stats.lock().unwrap_or_else(|e| e.into_inner()).recv_failures += 1;
+                if worth_logging(self.failures_total) {
+                    engine.store.log(&format!(
+                        "путь B: {}: приём с ручки не удался (код {code}; за жизнь потока — {}-й \
+                         раз) — повторю через {} мс",
+                        self.name,
+                        self.failures_total,
+                        pause.as_millis()
+                    ));
+                }
+                std::thread::sleep(pause);
+                None
+            }
+        }
+    }
+
+    /// Разбор одного пакета (или события) — под защитой от паники.
+    ///
+    /// Упавший разбор свой пакет в сеть не вернул: он выброшен, как пакет,
+    /// чьего хозяина не узнать (см. `TableUnread`), — приложение повторит.
+    /// Вернуть его как есть нельзя: неизвестно, чей он и успели ли его
+    /// переписать. `Some` — разбор падает подряд, и поток пора считать
+    /// сломанным.
+    fn guard(&mut self, engine: &Engine, body: impl FnOnce()) -> Option<Ended> {
+        let panic = self.caught(body)?;
+        engine.stats.lock().unwrap_or_else(|e| e.into_inner()).packet_panics += 1;
+        if worth_logging(self.panics_total) {
+            engine.store.log(&format!(
+                "путь B: {}: разбор пакета упал ({panic}; за жизнь потока — {}-й раз) — пакет \
+                 выброшен, перехват продолжается",
+                self.name, self.panics_total
+            ));
+        }
+        self.exhausted().then(|| {
+            Ended::Broken(format!("разбор падал на {} пакетах подряд", self.panics_in_row))
+        })
+    }
+
+    /// Выполняет разбор, ловя панику. `Some` — текст пойманной паники.
+    fn caught(&mut self, body: impl FnOnce()) -> Option<String> {
+        PACKET_PANICS.with(|cell| cell.set(Some(self.panics_total)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        PACKET_PANICS.with(|cell| cell.set(None));
+        let Err(panic) = outcome else {
+            self.panics_in_row = 0;
+            return None;
+        };
+        self.panics_total += 1;
+        self.panics_in_row += 1;
+        Some(panic_text(&*panic))
+    }
+
+    /// Разбор падает подряд слишком долго: поток пора считать сломанным.
+    fn exhausted(&self) -> bool {
+        self.panics_in_row >= PANICS_IN_ROW_MAX
+    }
 }
 
 /// Живой перехват: открытые ручки и потоки, которые их качают.
@@ -988,21 +1386,30 @@ impl Engine {
             watch: Mutex::new(watch),
             place: Mutex::new(place),
             lanes: Mutex::new(lanes),
+            look_serial: Mutex::new(()),
             inner: Mutex::new(Inner {
                 table: flows::Table::default(),
                 family: flows::Family::default(),
             }),
             dynamic: Mutex::new(None),
+            dynamic_changed: Condvar::new(),
             dynamic_retired: Mutex::new(std::collections::VecDeque::new()),
             dynamic_filter: Mutex::new(None),
             rebuild_serial: Mutex::new(()),
             udp_in_serial: Mutex::new(()),
             udp_ports: Mutex::new(std::collections::HashMap::new()),
             udp_in: Mutex::new(None),
+            udp_in_changed: Condvar::new(),
             udp_in_retired: Mutex::new(std::collections::VecDeque::new()),
             live: Mutex::new(None),
             stats: Mutex::new(Stats::default()),
             stop: AtomicBool::new(false),
+            tidy_lock: Mutex::new(()),
+            tidy_wake: Condvar::new(),
+            open_failures: std::sync::atomic::AtomicU64::new(0),
+            broken: AtomicBool::new(false),
+            on_broken: std::sync::OnceLock::new(),
+            breakdown: Mutex::new(()),
             resolver: Ipv4Addr::from(vpnsplit_core::hook::DEFAULT_DNS[0]),
             pending: Mutex::new(std::collections::HashMap::new()),
             pretend: Mutex::new(None),
@@ -1460,6 +1867,39 @@ impl Engine {
     ///
     /// Зовётся один раз, сразу после создания движка и до начала перехвата.
     pub fn restore(&self, remembered: &[flows::Remembered]) {
+        self.restore_as(remembered, "после перезапуска службы по записи");
+    }
+
+    /// Перенимает у сломавшегося движка (`broke`) тех, кто был под
+    /// присмотром, и уведённые в туннель потоки. Зовётся, как и `restore`,
+    /// до начала перехвата; `from` к этому времени остановлен.
+    ///
+    /// Без этого перезапуск перехвата был бы тем же, что перезапуск службы
+    /// без записи: всё, что запущено запускателями из списка, выпало бы из
+    /// туннеля, а потоки, уже уведённые в туннель, — из перехвата, и их
+    /// пакеты пошли бы с домашнего адреса.
+    pub fn inherit(&self, from: &Engine) {
+        let remembered = from.export();
+        let table = from.inner.lock().unwrap_or_else(|e| e.into_inner()).table.clone();
+        self.restore_as(&remembered, "после сбоя перехвата от прежнего движка");
+        let flows = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Inner { table: mine, family } = &mut *inner;
+            // Только потоки тех, кто принят: правило могли снять, процесс —
+            // завершиться, номер — достаться другому.
+            let mut table = table;
+            table.forget_unless(|pid| family.contains(pid));
+            *mine = table;
+            mine.len()
+        };
+        if flows > 0 {
+            self.store.log(&format!(
+                "путь B: от прежнего движка перенято уведённых в туннель потоков: {flows}"
+            ));
+        }
+    }
+
+    fn restore_as(&self, remembered: &[flows::Remembered], whence: &str) {
         if remembered.is_empty() {
             return;
         }
@@ -1475,7 +1915,7 @@ impl Engine {
             (back, grown, inner.family.len())
         };
         self.store.log(&format!(
-            "путь B: после перезапуска службы по записи возвращено под присмотр {back} из {} \
+            "путь B: {whence} возвращено под присмотр {back} из {} \
              процессов (прочие завершились, сняты правилом или найдены и без записи), ещё \
              {grown} — их потомки, родившиеся за это время; всего под присмотром {total}",
             remembered.len()
@@ -1593,10 +2033,17 @@ impl Engine {
     /// повторные пакеты этих соединений ушли бы домашним адресом, то есть
     /// случилась бы ровно та утечка, от которой мы защищаем.
     pub fn network_changed(&self) {
+        // Пересмотры — по одному: иначе взгляд на сеть, собранный раньше,
+        // мог бы лечь последним. Пакетные потоки этот замок не берут.
+        let _serial = self.look_serial.lock().unwrap_or_else(|e| e.into_inner());
+        // Сеть смотрится без замка дорожек: адаптеры, туннель и маршрут —
+        // системные вызовы, а дорожки на каждый пакет спрашивают потоки
+        // перехвата.
+        let sight = Sight::take();
         let (fresh, lanes_changed, lanes_now) = {
             let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
             let before = lanes.clone();
-            let fresh = Place::look(&mut lanes);
+            let fresh = Place::of(&mut lanes, &sight);
             (fresh, *lanes != before, lanes.describe())
         };
         let previous = {
@@ -1882,10 +2329,12 @@ impl Engine {
                     outcome.failed += 1;
                     if outcome.failed <= 3 {
                         let c = &direct.connection;
-                        self.store.log(&format!(
-                            "путь B: соединение {}:{} → {}:{} процесса {} оборвать не удалось — {e}",
-                            c.local, c.local_port, c.remote, c.remote_port, c.pid
-                        ));
+                        self.store.log_limited("путь B: перевод в VPN", || {
+                            format!(
+                                "путь B: соединение {}:{} → {}:{} процесса {} оборвать не удалось — {e}",
+                                c.local, c.local_port, c.remote, c.remote_port, c.pid
+                            )
+                        });
                     }
                 }
             }
@@ -1905,11 +2354,14 @@ impl Engine {
             },
             read_at,
         );
-        self.store.log(&format!(
-            "путь B: перевод в VPN соединений правила {rule}: оборвано {}, пропущено {} (закрылись, \
-             перестали быть прямыми или процесс уже не тот), не оборвались {}",
-            outcome.moved, outcome.skipped, outcome.failed
-        ));
+        // Перевод просит окно без повышения прав, и сколько угодно раз.
+        self.store.log_limited("путь B: перевод в VPN", || {
+            format!(
+                "путь B: перевод в VPN соединений правила {rule}: оборвано {}, пропущено {} (закрылись, \
+                 перестали быть прямыми или процесс уже не тот), не оборвались {}",
+                outcome.moved, outcome.skipped, outcome.failed
+            )
+        });
         Ok(outcome)
     }
 
@@ -2005,8 +2457,20 @@ impl Engine {
     fn name_route(&self, pid: Option<u32>, fallback: Ipv4Addr) -> Option<(Ipv4Addr, Ipv4Addr)> {
         let Some(pid) = pid else { return Some((fallback, self.resolver)) };
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Заказчик, признанный нашим уже после смерти, из родословной снят;
+        // его правило помнит запись о завершении (см. `Stopped::rule`). Без
+        // неё имя ушло бы в общий туннель к чужому серверу имён, а не туда,
+        // где его знают. Запись читается под `inner` (порядок замков тот
+        // же) и отпускается до `lanes`.
+        let remembered: Option<Arc<str>>;
+        let rule = match inner.family.rule_of(pid) {
+            Some(rule) => Some(rule),
+            None => {
+                remembered = self.stopped_record(pid).and_then(|stopped| stopped.rule);
+                remembered.as_deref()
+            }
+        };
         let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
-        let rule = inner.family.rule_of(pid);
         Some((lanes.tunnel(rule)?, lanes.resolver(rule).unwrap_or(self.resolver)))
     }
 
@@ -2167,6 +2631,10 @@ impl Engine {
         if self.settled.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid) {
             return false;
         }
+        // Мёртвого, которого уже ждали, не ждём снова (см. `worth_waiting`).
+        if !worth_waiting(self.stopped_record(pid).as_ref(), || proc::running_since(pid).is_some()) {
+            return false;
+        }
         let started = Instant::now();
         let asked = vpnsplit_net::etw::flush_process_events();
         let deadline = started + START_PATIENCE;
@@ -2208,6 +2676,15 @@ impl Engine {
                 // пришло: ждали его один раз, и хватит.
                 self.stopped_recently.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
                 settled.insert(pid);
+            } else if let Some(record) =
+                self.stopped_recently.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&pid)
+            {
+                // Процесса нет, и событие не пришло: это прежний хозяин
+                // номера, а не новый, о котором мы ещё не слышали. Ждали
+                // один раз — дальше о нём отвечает запись (`worth_waiting`).
+                // Отметка — в записи о завершении, а не в `settled`: её
+                // сотрёт событие о запуске нового хозяина.
+                record.awaited = true;
             }
         }
         let spent = started.elapsed().as_micros();
@@ -2245,24 +2722,50 @@ impl Engine {
 
     /// Завершение процесса: его потоки больше не нужны в фильтре.
     pub fn on_process_stopped(&self, pid: u32) {
+        // Был ли он нашим и под каким правилом — читается до отметки, чтобы
+        // спросивший сразу после неё уже видел ответ; что выяснится при
+        // снятии ниже, дописывается там же (см. `Stopped::ours`).
+        let (was_member, rule) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (inner.family.contains(pid), inner.family.rule_of(pid).map(Arc::<str>::from))
+        };
         // Сначала отметка «завершился», потом стирание решений: кто
         // запоминает решение, сверяется с отметкой под замком решений, и
         // запись, сделанная после стирания, так не появится.
         {
             let now = Instant::now();
             let mut stopped = self.stopped_recently.lock().unwrap_or_else(|e| e.into_inner());
-            stopped.insert(pid, now);
+            stopped.insert(pid, Stopped { at: now, ours: was_member, rule, awaited: false });
             // События о запуске новых хозяев номеров могут теряться;
             // расти без предела карте незачем.
             if stopped.len() > 1024 {
-                stopped.retain(|_, at| now.duration_since(*at) < STOPPED_MEMORY);
+                stopped.retain(|_, record| now.duration_since(record.at) < STOPPED_MEMORY);
             }
         }
         // Номер освободился и достанется кому-то другому; о новом хозяине
         // мы ничего не знаем, пока не придёт событие о его запуске.
         self.settled.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
-        self.name_verdicts.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
-        self.release(pid, |family| family.stopped(pid));
+        let verdict = self.name_verdicts.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
+        self.release(pid, |family| {
+            // Принятый между чтением выше и снятием — тоже наш. Отметка
+            // ставится здесь, под `inner`, в один миг со снятием: иначе
+            // `name_verdict`, читающий запись, а потом родословную, мог бы
+            // попасть между ними и счесть его чужим. Замок записей о
+            // завершении после `inner` — в принятом порядке.
+            let rule = family.rule_of(pid).map(Arc::<str>::from);
+            let released = family.stopped(pid);
+            if released || verdict == Some(true) {
+                if let Some(record) =
+                    self.stopped_recently.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&pid)
+                {
+                    record.ours = true;
+                    if record.rule.is_none() {
+                        record.rule = rule;
+                    }
+                }
+            }
+            released
+        });
         // Счётчики процесса снимаются у всех, не только у своих: иначе
         // они достались бы следующему хозяину номера. У своего их уже
         // забрал `release`.
@@ -2275,7 +2778,17 @@ impl Engine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&pid)
-            .is_some_and(|at| at.elapsed() < STOPPED_MEMORY)
+            .is_some_and(|record| record.at.elapsed() < STOPPED_MEMORY)
+    }
+
+    /// Запись о недавнем завершении процесса с этим номером, если есть.
+    fn stopped_record(&self, pid: u32) -> Option<Stopped> {
+        self.stopped_recently
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pid)
+            .filter(|record| record.at.elapsed() < STOPPED_MEMORY)
+            .cloned()
     }
 
     /// Обработано ли завершение процесса с этим номером не раньше `taken`.
@@ -2291,7 +2804,7 @@ impl Engine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&pid)
-            .is_some_and(|at| *at >= taken)
+            .is_some_and(|record| record.at >= taken)
     }
 
     /// Выбрасывает из родословной, найденной по снимку в `taken`, тех, чьё
@@ -2302,7 +2815,7 @@ impl Engine {
             family
                 .members()
                 .map(|(pid, _)| pid)
-                .filter(|pid| stopped.get(pid).is_some_and(|at| *at >= taken))
+                .filter(|pid| stopped.get(pid).is_some_and(|record| record.at >= taken))
                 .collect()
         };
         for pid in gone {
@@ -2359,18 +2872,35 @@ impl Engine {
         }
     }
 
-    /// Поток чистки: раз в `TIDY_EVERY` выбрасывает устаревшее. Спит
-    /// короткими отрезками, чтобы остановка движка его не ждала.
+    /// Поток чистки: раз в `TIDY_EVERY` выбрасывает устаревшее. Между
+    /// проходами ждёт сигнала остановки (`tidy_wake`), а не просыпается по
+    /// пять раз в секунду проверить флаг: остановка движка его всё так же
+    /// не ждёт.
     fn tidy_loop(&self) {
-        let mut last = Instant::now();
-        while !self.stopping() {
-            std::thread::sleep(Duration::from_millis(200));
-            if last.elapsed() < TIDY_EVERY {
-                continue;
+        loop {
+            let until = Instant::now() + TIDY_EVERY;
+            {
+                let mut held = self.tidy_lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if self.stopping() {
+                        return;
+                    }
+                    let Some(left) = until.checked_duration_since(Instant::now()) else { break };
+                    held = self.tidy_wake.wait_timeout(held, left).unwrap_or_else(|e| e.into_inner()).0;
+                }
             }
-            last = Instant::now();
             self.tidy();
         }
+    }
+
+    /// Разбудить всех, кто ждёт без пакетов в руках: потоки динамических
+    /// ручек и ручек ответов UDP и поток чистки. Зовётся после флага
+    /// остановки.
+    fn wake_waiters(&self) {
+        wake(&self.dynamic, &self.dynamic_changed);
+        wake(&self.udp_in, &self.udp_in_changed);
+        let _held = self.tidy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.tidy_wake.notify_all();
     }
 
     /// Выбрасывает то, что осталось от процессов и потоков, о конце которых
@@ -2382,7 +2912,7 @@ impl Engine {
         self.stopped_recently
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, at| now.duration_since(*at) < STOPPED_MEMORY);
+            .retain(|_, record| now.duration_since(record.at) < STOPPED_MEMORY);
         self.sweep_flows();
 
         // Члены и отметки — до снимка, не после: принятый или отмеченный
@@ -2437,6 +2967,36 @@ impl Engine {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|pid, _| !stale_marks.contains(pid));
         }
+        self.sweep_counters(&alive);
+    }
+
+    /// Счётчики процессов, о завершении которых события не было (см.
+    /// `flows::Absence::stale_counters`). Раньше их снимало только событие о
+    /// завершении: с потерянным они жили до остановки движка, а номер с
+    /// чужими счётчиками доставался новому хозяину.
+    ///
+    /// Зовётся после снятия членов: у своего счётчики забирает в счёт
+    /// правила `release`, и выбросить их раньше значило бы потерять этот
+    /// счёт. Номера копируются уже после снимка `alive`: процесс, запущенный
+    /// между ними, на этом проходе выглядит пропавшим, но выбрасывается
+    /// только пропавший дважды подряд. Время создания спрашивается без
+    /// замка и только у живых.
+    fn sweep_counters(&self, alive: &std::collections::HashSet<u32>) {
+        let counted: Vec<u32> = self.seen.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        let sightings: Vec<(u32, bool, Option<u64>)> = counted
+            .into_iter()
+            .map(|pid| {
+                let live = alive.contains(&pid);
+                (pid, live, if live { proc::created(pid) } else { None })
+            })
+            .collect();
+        let stale = self.absence.lock().unwrap_or_else(|e| e.into_inner()).stale_counters(sightings);
+        if !stale.is_empty() {
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            for pid in &stale {
+                seen.remove(pid);
+            }
+        }
     }
 
     /// Выбрасывает из таблицы потоки, которых нет в таблице соединений ядра
@@ -2490,7 +3050,8 @@ impl Engine {
         let _serial = self.rebuild_serial.lock().unwrap_or_else(|e| e.into_inner());
         // Движок останавливается: ручки закрываются, и открывать новую —
         // значит оставить после остановки ручку, которая глотает пакеты.
-        if self.stopping() {
+        // Сломан — то же: поток, читавший динамические ручки, мёртв.
+        if self.halted() {
             return false;
         }
         let started = Instant::now();
@@ -2554,9 +3115,7 @@ impl Engine {
             Some(text) => match divert::Handle::intercept_network(text) {
                 Ok(handle) => Some(Arc::new(handle)),
                 Err(e) => {
-                    self.store.log(&format!("путь B: фильтр на {count} потоков не открылся — {e}"));
-                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                    stats.failed += 1;
+                    self.opening_failed(&format!("фильтр на {count} потоков не открылся — {e}"));
                     return false;
                 }
             },
@@ -2575,6 +3134,7 @@ impl Engine {
         if let Some(old) = previous {
             retire(&self.dynamic_retired, old);
         }
+        wake(&self.dynamic, &self.dynamic_changed);
 
         let spent = started.elapsed().as_micros();
         let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -2592,12 +3152,101 @@ impl Engine {
         true
     }
 
+    /// Новая ручка (динамическая или ответов UDP) не открылась. Перестройка
+    /// идёт на каждое открытие и закрытие соединения, и сбой драйвера иначе
+    /// давал бы по строке на каждое; частота строк — как у прочих сбоев,
+    /// повторяющихся на каждом пакете (`worth_logging`), с общим счётом.
+    fn opening_failed(&self, what: &str) {
+        self.stats.lock().unwrap_or_else(|e| e.into_inner()).failed += 1;
+        let count = self.open_failures.fetch_add(1, Ordering::AcqRel) + 1;
+        if worth_logging(count) {
+            self.store.log(&format!("путь B: {what} (за жизнь движка — {count}-й раз)"));
+        }
+    }
+
     fn current(&self) -> Option<Arc<divert::Handle>> {
         self.dynamic.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    /// Открывать ли новые ручки нельзя: движок останавливается или сломан.
+    /// Ручка, открытая после этого, осталась бы без читателя и глотала бы
+    /// пакеты.
+    fn halted(&self) -> bool {
+        self.stopping() || self.broken.load(Ordering::Acquire)
+    }
+
+    /// Сломан ли движок (`broke`): поток перехвата вышел без команды. Такой
+    /// движок не чинится — его останавливают и поднимают новый.
+    pub fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
+    }
+
+    /// Кому сообщить о поломке. Ставится один раз, до `start`.
+    pub fn set_on_broken(&self, callback: Breakdown) {
+        let _ = self.on_broken.set(callback);
+    }
+
+    /// Поток перехвата `name` вышел без команды остановиться. Зовётся из
+    /// него же, когда его задача уже вернулась, — без замков движка.
+    ///
+    /// Сначала флаг — перестройки после него новых ручек не открывают, —
+    /// потом служба (`on_broken`, один раз на движок): она закрывает
+    /// приложениям пути B сеть запретами WFP (`divert_outage` в `daemon`)
+    /// и только потом возвращается. И лишь после неё закрывается приём с
+    /// ручек этого потока (`release`): их пакеты идут дальше мимо
+    /// перехвата, а не копятся в очереди, которую никто не читает. В
+    /// обратном порядке пакеты приложений пути B, уже не перехваченные и
+    /// ещё не запрещённые, уходили бы мимо VPN: новые соединения напрямую,
+    /// уведённые — с домашним адресом. Пока служба ставит запреты, пакеты
+    /// этих ручек ждут в очереди, как ждали у умершего потока и раньше.
+    /// Правила без «блокировать мимо VPN» запретов не получают и до
+    /// подъёма нового движка идут мимо VPN — так задумано. Остальные потоки
+    /// работают до пересоздания движка.
+    fn broke(&self, name: &str, why: &str, release: impl FnOnce()) {
+        {
+            // Второй сломавшийся поток ждёт здесь конца доклада первого.
+            let _told = self.breakdown.lock().unwrap_or_else(|e| e.into_inner());
+            let first = !self.broken.swap(true, Ordering::AcqRel);
+            // Служба узнаёт один раз: пересоздаётся движок целиком.
+            if first {
+                if let Some(callback) = self.on_broken.get() {
+                    // Паника службы не должна оставить ручки без читателя
+                    // до остановки движка: о ней скажет обработчик паник.
+                    let report = || callback(&format!("{name}: {why}"));
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(report));
+                }
+            }
+        }
+        release();
+        self.store.log(&format!(
+            "путь B: поток {name} перехвата остановился без команды — {why}. Приём с его ручек \
+             закрыт, пакеты идут мимо перехвата до перезапуска движка"
+        ));
+    }
+
+    /// Закрыть приём с динамических ручек — нынешней и заменённых: поток,
+    /// который их читал, сломался. Под замком перестроек, как в `stop`:
+    /// начатая перестройка иначе могла бы поставить ручку после нас.
+    fn release_dynamic(&self) {
+        let _serial = self.rebuild_serial.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = self.dynamic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            handle.stop();
+        }
+        *self.dynamic_filter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.dynamic_retired.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// То же для ручек ответов UDP.
+    fn release_udp_in(&self) {
+        let _serial = self.udp_in_serial.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = self.udp_in.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            handle.stop();
+        }
+        self.udp_in_retired.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Включает перехват и возвращается. Дальше он живёт сам, пока его не
@@ -2625,28 +3274,73 @@ impl Engine {
         {
             // Поток не завести — случай редкий, но ручки в этот момент уже
             // открыты, и бросать их нельзя: открытая ручка глотает пакеты.
-            let mut spawn = |name: &str, task: Box<dyn FnOnce() + Send + 'static>| {
-                match std::thread::Builder::new().name(name.to_owned()).spawn(task) {
+            // Каждый поток — под присмотром: вышел он не по остановке (ручка
+            // сломалась, паника вне разбора пакета) — приём с его ручек
+            // закрывается (`release`), и движок помечается сломанным
+            // (`broke`). Иначе перехватывающая ручка оставалась открытой без
+            // читателя до остановки движка, и всё, что она ловит, у всей
+            // машины молча пропадало.
+            type Task = Box<dyn FnOnce() -> Ended + Send + 'static>;
+            type Release = Box<dyn FnOnce(&Engine) + Send + 'static>;
+            let mut spawn = |name: &'static str, task: Task, release: Release| {
+                let engine = self.clone();
+                let watched = move || {
+                    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                    if engine.stopping() {
+                        return;
+                    }
+                    let why = match ended {
+                        Ok(Ended::Broken(why)) => why,
+                        Ok(Ended::Stopped) => "поток вышел сам".to_owned(),
+                        Err(panic) => format!("паника: {}", panic_text(&*panic)),
+                    };
+                    engine.broke(name, &why, || release(&engine));
+                };
+                match std::thread::Builder::new().name(name.to_owned()).spawn(watched) {
                     Ok(join) => workers.push(join),
                     Err(e) => failure = Some(format!("не удалось завести поток {name}: {e}")),
                 }
             };
+            // Ручки только для чтения (события потоков и сокетов) ничего не
+            // держат: закрывать у них нечего.
+            let keep: fn() -> Release = || Box::new(|_: &Engine| {});
             let (a, b, c, d) = (self.clone(), self.clone(), self.clone(), self.clone());
             let (syn_a, flow_c, dns_d) = (syn.clone(), flows_handle.clone(), dns.clone());
-            spawn("pathb-syn", Box::new(move || a.pump_syn(&syn_a)));
-            spawn("pathb-flow", Box::new(move || b.pump_dynamic()));
-            spawn("pathb-watch", Box::new(move || c.watch_flows(&flow_c)));
-            spawn("pathb-dns", Box::new(move || d.pump_dns(&dns_d)));
+            let (syn_r, dns_r) = (syn.clone(), dns.clone());
+            spawn("pathb-syn", Box::new(move || a.pump_syn(&syn_a)), Box::new(move |_| syn_r.stop()));
+            spawn(
+                "pathb-flow",
+                Box::new(move || b.pump_dynamic()),
+                Box::new(|engine: &Engine| engine.release_dynamic()),
+            );
+            spawn("pathb-watch", Box::new(move || c.watch_flows(&flow_c)), keep());
+            spawn("pathb-dns", Box::new(move || d.pump_dns(&dns_d)), Box::new(move |_| dns_r.stop()));
             let (e, f, g) = (self.clone(), self.clone(), self.clone());
-            let (udp_e, sockets_g) = (udp.clone(), sockets.clone());
-            spawn("pathb-udp-out", Box::new(move || e.pump_udp_out(&udp_e)));
-            spawn("pathb-udp-in", Box::new(move || f.pump_udp_in()));
-            spawn("pathb-sockets", Box::new(move || g.watch_sockets(&sockets_g)));
+            let (udp_e, sockets_g, udp_r) = (udp.clone(), sockets.clone(), udp.clone());
+            spawn(
+                "pathb-udp-out",
+                Box::new(move || e.pump_udp_out(&udp_e)),
+                Box::new(move |_| udp_r.stop()),
+            );
+            spawn(
+                "pathb-udp-in",
+                Box::new(move || f.pump_udp_in()),
+                Box::new(|engine: &Engine| engine.release_udp_in()),
+            );
+            spawn("pathb-sockets", Box::new(move || g.watch_sockets(&sockets_g)), keep());
             let h = self.clone();
-            spawn("pathb-tidy", Box::new(move || h.tidy_loop()));
+            spawn(
+                "pathb-tidy",
+                Box::new(move || {
+                    h.tidy_loop();
+                    Ended::Stopped
+                }),
+                keep(),
+            );
         }
         if let Some(e) = failure {
             self.stop.store(true, Ordering::Release);
+            self.wake_waiters();
             syn.stop();
             flows_handle.stop();
             dns.stop();
@@ -2685,6 +3379,23 @@ impl Engine {
         let names = match names {
             Ok(trace) => {
                 self.names_live.store(true, Ordering::Release);
+                // Сеанс могут остановить снаружи. Пока его нет, заказчики
+                // имён неизвестны, и в туннель, как без слежения, уходит весь
+                // DNS машины: иначе имена приложений из списка, не дождавшись
+                // события, шли бы домашним путём.
+                let weak = Arc::downgrade(self);
+                trace.on_trouble(move |what, working| {
+                    if let Some(engine) = weak.upgrade() {
+                        // Движок останавливается — слежения больше нет и так.
+                        if !engine.stopping() {
+                            engine.names_live.store(working, Ordering::Release);
+                        }
+                        engine.store.log(&format!(
+                            "путь B: {what}{}",
+                            if working { "" } else { " — пока его нет, в туннель уходит весь DNS машины" }
+                        ));
+                    }
+                });
                 Some(trace)
             }
             Err(e) => {
@@ -2700,6 +3411,11 @@ impl Engine {
         *slot = Some(Live { syn, flows: flows_handle, dns, names, udp, sockets, workers });
         drop(slot);
         self.refresh_udp_in();
+        // Потоки, перенятые у сломавшегося движка (`inherit`), должны снова
+        // попасть в перехват сразу, а не со следующим новым соединением.
+        if !self.inner.lock().unwrap_or_else(|e| e.into_inner()).table.is_empty() {
+            self.rebuild();
+        }
         self.store.log(&format!(
             "путь B: перехват включён; имена уводятся на {} ({}); через перехват идёт весь \
              исходящий UDP наружу",
@@ -2745,6 +3461,23 @@ impl Engine {
             self.name_verdicts.lock().unwrap_or_else(|e| e.into_inner()).get(&pid).copied()
         {
             return ours;
+        }
+        // Заказчик, который спросил и вышел: его имя служба кеша
+        // переспрашивает ещё секунды, и судить его через `belongs` — это
+        // снимок системы и `START_PATIENCE` ожидания события, которого не
+        // будет, на каждый пакет DNS, пока поток имён, один на всю машину,
+        // стоит. Ответ — по тому, что помнится о нём (см. `Stopped`), а
+        // если события о запуске для номера ещё не ждали — через `belongs`
+        // один раз: так же выглядит и новый хозяин номера, вышедший раньше
+        // своего события (см. `worth_waiting`). Запоминать ответ не нужно и
+        // нельзя (см. ниже): он стоит одного открытия процесса.
+        if let Some(stopped) = self.stopped_record(pid) {
+            let in_family = self.inner.lock().unwrap_or_else(|e| e.into_inner()).family.contains(pid);
+            if let Some(ours) =
+                stopped_verdict(&stopped, in_family, || proc::running_since(pid).is_some())
+            {
+                return ours;
+            }
         }
         let ours = self.belongs(pid);
         let mut verdicts = self.name_verdicts.lock().unwrap_or_else(|e| e.into_inner());
@@ -2802,7 +3535,10 @@ impl Engine {
         // по-разному: просьба отдать события, приход самого события и
         // решение «наш ли заказчик» (оно стоит снимка системы).
         let mut flush_took = Duration::ZERO;
-        let mut verdict_took = Duration::ZERO;
+        // Решения «наш ли» — каждому заказчику одно на весь запрос (см.
+        // `Judged`): иначе срок, продлённый на время решения, давал ещё круг
+        // и то же решение заново, и долгое решение удваивало ожидание.
+        let mut judged = Judged::default();
         let mut asker_after: Option<Duration> = None;
         let mut asker: Option<u32> = None;
         let verdict = loop {
@@ -2812,9 +3548,8 @@ impl Engine {
             if !askers.is_empty() && asker_after.is_none() {
                 asker_after = Some(if flushed { started.elapsed() } else { Duration::ZERO });
             }
-            let judging = Instant::now();
-            let ours = askers.iter().copied().find(|pid| self.name_verdict(*pid));
-            verdict_took += judging.elapsed();
+            let ours = judged.first_ours(&askers, |pid| self.name_verdict(pid));
+            let verdict_took = judged.took;
             if ours.is_some() {
                 asker = ours;
                 break NameOwner::Asked;
@@ -2831,6 +3566,8 @@ impl Engine {
             }
             // Время, ушедшее на решение «наш ли», в срок не засчитывается:
             // срок — про то, сколько ждать события, а не про нашу работу.
+            // Засчитывается каждое решение один раз (см. `Judged`), и
+            // продление не ведёт к тому же решению на следующем круге.
             let patience =
                 if askers.is_empty() { DNS_PATIENCE } else { DNS_SETTLE } + verdict_took;
             let left = (started + patience).saturating_duration_since(Instant::now());
@@ -2881,7 +3618,7 @@ impl Engine {
                         Some(after) => format!("объявился через {} мкс", after.as_micros()),
                         None => "не объявился".to_owned(),
                     },
-                    verdict_took.as_micros()
+                    judged.took.as_micros()
                 ));
             }
         }
@@ -2898,8 +3635,10 @@ impl Engine {
             }
             std::mem::take(&mut asked.late)
         };
+        // Один заказчик бывает в пачке не раз — судится он однажды.
+        let mut judged = Judged::default();
         for (pid, name) in late {
-            if !self.name_verdict(pid) {
+            if judged.first_ours(&[pid], |pid| self.name_verdict(pid)).is_none() {
                 continue;
             }
             let count = {
@@ -2924,7 +3663,7 @@ impl Engine {
         // ручка, открытая по старому адресу туннеля, могла лечь в слот
         // последней (одновременные смена сети и новые дорожки).
         let _serial = self.udp_in_serial.lock().unwrap_or_else(|e| e.into_inner());
-        if self.stopping() {
+        if self.halted() {
             return;
         }
         // Настоящее положение, а не то, что показывает проверка отказа:
@@ -2940,10 +3679,7 @@ impl Engine {
             false => match divert::Handle::intercept_network(&udp_in_filter(&tunnels)) {
                 Ok(handle) => Some(Arc::new(handle)),
                 Err(e) => {
-                    self.store
-                        .log(&format!("путь B: ручка ответов UDP не открылась — {e}"));
-                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                    stats.failed += 1;
+                    self.opening_failed(&format!("ручка ответов UDP не открылась — {e}"));
                     None
                 }
             },
@@ -2957,6 +3693,7 @@ impl Engine {
         if let Some(old) = previous {
             retire(&self.udp_in_retired, old);
         }
+        wake(&self.udp_in, &self.udp_in_changed);
     }
 
     /// Останавливает перехват и отдаёт счётчики. Вызвать дважды не ошибка:
@@ -2965,6 +3702,7 @@ impl Engine {
         let live = self.live.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(live) = live {
             self.stop.store(true, Ordering::Release);
+            self.wake_waiters();
             live.syn.stop();
             live.flows.stop();
             live.dns.stop();
@@ -3010,234 +3748,247 @@ impl Engine {
     }
 
     /// Статическая ручка: начало соединения.
-    fn pump_syn(&self, handle: &divert::Handle) {
+    fn pump_syn(&self, handle: &divert::Handle) -> Ended {
         let mut buffer = vec![0u8; divert::MAX_PACKET];
-        while let Ok((length, mut address)) = handle.next_packet(&mut buffer) {
-            let packet = &mut buffer[..length];
-            let place = self.place();
-            let mut rewritten = false;
-            // Пакет, который мы решили не возвращать в сеть. Для приложения
-            // это отказ в связи, для нас — не состоявшаяся утечка.
-            let mut discard = false;
-            {
-                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                stats.syns += 1;
-                if address.impostor() {
-                    stats.impostor += 1;
+        let mut receiving = Receiving::new("pathb-syn");
+        loop {
+            let (length, address) = match handle.next_packet(&mut buffer) {
+                Ok(packet) => {
+                    receiving.received();
+                    packet
                 }
+                Err(code) => match receiving.failed(self, code) {
+                    Some(ended) => return ended,
+                    None => continue,
+                },
+            };
+            let packet = &mut buffer[..length];
+            if let Some(ended) = receiving.guard(self, || self.on_syn(handle, packet, address)) {
+                return ended;
             }
+            if self.stopping() {
+                return Ended::Stopped;
+            }
+        }
+    }
 
-            // Пометку «подсунут» ставит не только наш реинжект: на этой
-            // машине WinDivert держат ещё `zapret` и `VpnClient`, и их
-            // пакеты приходят к нам уже с этой пометкой. Отсеивать по ней
-            // значит не увидеть почти ничего. От двойной подмены защищает
-            // не флаг, а само условие ниже: свой же пакет уходит с адресом
-            // туннеля и под «источник равен домашнему» уже не подходит.
-            if let (Some(home), Some(mut header)) = (place.home(), ipv4::Header::new(packet)) {
-                // Своя сеть в туннель не уводится: на том конце таких
-                // адресов нет, и приложение из списка просто перестало бы
-                // видеть роутер, принтер и соседние компьютеры.
-                //
-                // Исключение — внутренние сети VPN: адрес из них ведёт в
-                // туннель того приложения, чьему подключению сервер эту
-                // сеть назначил.
-                let inside = ipv4::stays_home(header.destination());
-                let worth = !inside
-                    || self
-                        .lanes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .any_inside(header.destination());
-                if header.source() == home.source && worth {
-                    if let Some((local_port, remote_port)) = header.ports() {
-                        let key = flows::Key {
-                            protocol: ipv4::PROTO_TCP,
-                            local_port,
-                            remote: header.destination(),
-                            remote_port,
-                        };
-                        let owner = if inside { self.inside_owner(&key) } else { self.ours(&key) };
-                        // Таблица не прочиталась — хозяин неизвестен, и
-                        // выпустить начало домой значило бы, может быть,
-                        // выпустить своё. Пакет выбрасывается, приложение
-                        // повторит начало, и решать будем заново.
-                        let owner = match owner {
-                            Ok(owner) => owner,
-                            Err(TableUnread) => {
-                                discard = true;
-                                self.stats.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
-                                None
-                            }
-                        };
-                        if let Some(pid) = owner {
-                            // Туннель у каждого правила свой. Не поднят он —
-                            // соединение отклоняется, даже если рядом
-                            // работает туннель другого правила.
-                            match place.tunnel().and(self.tunnel_for(pid)) {
-                                Some(tunnel) => {
-                                    // Процесс мог завершиться (или потерять
-                                    // правило) между опознанием и этой
-                                    // строкой. Его поток, занесённый после
-                                    // `forget_process`, остался бы в таблице
-                                    // навсегда — поэтому проверка под тем же
-                                    // замком, что и запись.
-                                    let fresh = {
-                                        let mut inner =
-                                            self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                                        if inner.family.contains(pid) {
-                                            let fresh = !inner.table.contains(&key);
-                                            inner.table.opened(key, pid);
-                                            Some(fresh)
-                                        } else {
-                                            None
-                                        }
-                                    };
-                                    // Наружу такое начало не отпускается: оно
-                                    // было нашим, и домашним адресом ему уходить
-                                    // нельзя. Сокет умершего процесса закрыт, а
-                                    // приложение, лишившееся правила, повторит
-                                    // попытку и пойдёт уже как чужое.
-                                    let Some(fresh) = fresh else {
-                                        self.stats.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
-                                        if self.stopping() {
-                                            break;
-                                        }
-                                        continue;
-                                    };
-                                    // Фильтр перестраивается, пока пакет у нас
-                                    // в руках. Это и есть то самое удержание.
-                                    //
-                                    // Не перестроился — потока в перехвате нет,
-                                    // и отпустить SYN нельзя никак: с адресом
-                                    // туннеля ответ не переписался бы, с
-                                    // домашним соединение ушло бы мимо VPN.
-                                    // Пакет выбрасывается, приложение повторит
-                                    // начало, и попытка будет заново.
-                                    if !self.rebuild() {
-                                        if fresh {
-                                            self.inner
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .table
-                                                .closed(&key);
-                                        }
-                                        discard = true;
-                                        self.stats.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
+    /// Одно начало соединения со статической ручки: решить, чьё оно, и
+    /// вернуть в сеть — как есть, с адресом туннеля — или не вернуть.
+    fn on_syn(&self, handle: &divert::Handle, packet: &mut [u8], mut address: divert::Address) {
+        let place = self.place();
+        let mut rewritten = false;
+        // Пакет, который мы решили не возвращать в сеть. Для приложения
+        // это отказ в связи, для нас — не состоявшаяся утечка.
+        let mut discard = false;
+        {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.syns += 1;
+            if address.impostor() {
+                stats.impostor += 1;
+            }
+        }
+
+        // Пометку «подсунут» ставит не только наш реинжект: на этой
+        // машине WinDivert держат ещё `zapret` и `VpnClient`, и их
+        // пакеты приходят к нам уже с этой пометкой. Отсеивать по ней
+        // значит не увидеть почти ничего. От двойной подмены защищает
+        // не флаг, а само условие ниже: свой же пакет уходит с адресом
+        // туннеля и под «источник равен домашнему» уже не подходит.
+        if let (Some(home), Some(mut header)) = (place.home(), ipv4::Header::new(packet)) {
+            // Своя сеть в туннель не уводится: на том конце таких
+            // адресов нет, и приложение из списка просто перестало бы
+            // видеть роутер, принтер и соседние компьютеры.
+            //
+            // Исключение — внутренние сети VPN: адрес из них ведёт в
+            // туннель того приложения, чьему подключению сервер эту
+            // сеть назначил.
+            let inside = ipv4::stays_home(header.destination());
+            let worth = !inside
+                || self
+                    .lanes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .any_inside(header.destination());
+            if header.source() == home.source && worth {
+                if let Some((local_port, remote_port)) = header.ports() {
+                    let key = flows::Key {
+                        protocol: ipv4::PROTO_TCP,
+                        local_port,
+                        remote: header.destination(),
+                        remote_port,
+                    };
+                    let owner = if inside { self.inside_owner(&key) } else { self.ours(&key) };
+                    // Таблица не прочиталась — хозяин неизвестен, и
+                    // выпустить начало домой значило бы, может быть,
+                    // выпустить своё. Пакет выбрасывается, приложение
+                    // повторит начало, и решать будем заново.
+                    let owner = match owner {
+                        Ok(owner) => owner,
+                        Err(TableUnread) => {
+                            discard = true;
+                            self.stats.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
+                            None
+                        }
+                    };
+                    if let Some(pid) = owner {
+                        // Туннель у каждого правила свой. Не поднят он —
+                        // соединение отклоняется, даже если рядом
+                        // работает туннель другого правила.
+                        match place.tunnel().and(self.tunnel_for(pid)) {
+                            Some(tunnel) => {
+                                // Процесс мог завершиться (или потерять
+                                // правило) между опознанием и этой
+                                // строкой. Его поток, занесённый после
+                                // `forget_process`, остался бы в таблице
+                                // навсегда — поэтому проверка под тем же
+                                // замком, что и запись.
+                                let fresh = {
+                                    let mut inner =
+                                        self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                    if inner.family.contains(pid) {
+                                        let fresh = !inner.table.contains(&key);
+                                        inner.table.opened(key, pid);
+                                        Some(fresh)
                                     } else {
-                                        // Повторное начало того же соединения
-                                        // (первое потерялось в пути) — не новое
-                                        // соединение, и считать его дважды нельзя:
-                                        // счёт сверяется с числом соединений,
-                                        // которые процесс открыл.
-                                        // Соединения со своей сетью считаются
-                                        // отдельно (как местные), и вторым разом
-                                        // сюда не попадают.
-                                        if fresh && !inside {
-                                            self.seen
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .entry(pid)
-                                                .or_default()
-                                                .led += 1;
-                                        }
-                                        header.set_source(tunnel);
-                                        rewritten = true;
-                                        let decided = {
-                                            let mut stats =
-                                                self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                                            stats.decided += 1;
-                                            stats.flows_opened += 1;
-                                            stats.decided
-                                        };
-                                        if decided <= 8 {
-                                            self.store.log(&format!(
-                                                "путь B: увожу в туннель {}:{} → {}:{}, процесс {pid}",
-                                                home.source, local_port, key.remote, remote_port
-                                            ));
-                                        }
+                                        None
                                     }
-                                }
-                                // Туннеля нет, а правило велит без VPN идти
-                                // напрямую: начало уходит как есть. Поток в
-                                // таблицу не заносится — он домашний, и
-                                // переписывать его не нужно ни сейчас, ни
-                                // когда VPN вернётся (тогда его можно будет
-                                // перевести — см. `move_to_tunnel`).
-                                None if self.goes_direct(pid) => {
-                                    if !inside {
-                                        self.note_bypass(pid, &key);
+                                };
+                                // Наружу такое начало не отпускается: оно
+                                // было нашим, и домашним адресом ему уходить
+                                // нельзя. Сокет умершего процесса закрыт, а
+                                // приложение, лишившееся правила, повторит
+                                // попытку и пойдёт уже как чужое.
+                                let Some(fresh) = fresh else {
+                                    self.stats.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
+                                    return;
+                                };
+                                // Фильтр перестраивается, пока пакет у нас
+                                // в руках. Это и есть то самое удержание.
+                                //
+                                // Не перестроился — потока в перехвате нет,
+                                // и отпустить SYN нельзя никак: с адресом
+                                // туннеля ответ не переписался бы, с
+                                // домашним соединение ушло бы мимо VPN.
+                                // Пакет выбрасывается, приложение повторит
+                                // начало, и попытка будет заново.
+                                if !self.rebuild() {
+                                    if fresh {
+                                        self.inner
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .table
+                                            .closed(&key);
                                     }
-                                    let count = {
-                                        let mut stats =
-                                            self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                                        stats.bypassed += 1;
-                                        stats.bypassed
-                                    };
-                                    if count <= 8 {
-                                        self.store.log(&format!(
-                                            "путь B: VPN нет — выпускаю напрямую, как выбрано у \
-                                             правила: {}:{} → {}:{}, процесс {pid}",
-                                            home.source, local_port, key.remote, remote_port
-                                        ));
-                                    }
-                                }
-                                // Туннеля нет. Поток в таблицу не заносим и
-                                // фильтр не трогаем: повторные попытки
-                                // придут сюда же и будут отклонены так же.
-                                None => {
                                     discard = true;
-                                    let refused = {
+                                    self.stats.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
+                                } else {
+                                    // Повторное начало того же соединения
+                                    // (первое потерялось в пути) — не новое
+                                    // соединение, и считать его дважды нельзя:
+                                    // счёт сверяется с числом соединений,
+                                    // которые процесс открыл.
+                                    // Соединения со своей сетью считаются
+                                    // отдельно (как местные), и вторым разом
+                                    // сюда не попадают.
+                                    if fresh && !inside {
+                                        self.seen
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .entry(pid)
+                                            .or_default()
+                                            .led += 1;
+                                    }
+                                    header.set_source(tunnel);
+                                    rewritten = true;
+                                    let decided = {
                                         let mut stats =
                                             self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                                        stats.dropped += 1;
-                                        stats.dropped
+                                        stats.decided += 1;
+                                        stats.flows_opened += 1;
+                                        stats.decided
                                     };
-                                    if refused <= 8 {
+                                    if decided <= 8 {
                                         self.store.log(&format!(
-                                            "путь B: туннеля нет — отклоняю соединение \
-                                             {}:{} → {}:{}, процесс {pid}",
+                                            "путь B: увожу в туннель {}:{} → {}:{}, процесс {pid}",
                                             home.source, local_port, key.remote, remote_port
                                         ));
                                     }
+                                }
+                            }
+                            // Туннеля нет, а правило велит без VPN идти
+                            // напрямую: начало уходит как есть. Поток в
+                            // таблицу не заносится — он домашний, и
+                            // переписывать его не нужно ни сейчас, ни
+                            // когда VPN вернётся (тогда его можно будет
+                            // перевести — см. `move_to_tunnel`).
+                            None if self.goes_direct(pid) => {
+                                if !inside {
+                                    self.note_bypass(pid, &key);
+                                }
+                                let count = {
+                                    let mut stats =
+                                        self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                                    stats.bypassed += 1;
+                                    stats.bypassed
+                                };
+                                if count <= 8 {
+                                    self.store.log(&format!(
+                                        "путь B: VPN нет — выпускаю напрямую, как выбрано у \
+                                         правила: {}:{} → {}:{}, процесс {pid}",
+                                        home.source, local_port, key.remote, remote_port
+                                    ));
+                                }
+                            }
+                            // Туннеля нет. Поток в таблицу не заносим и
+                            // фильтр не трогаем: повторные попытки
+                            // придут сюда же и будут отклонены так же.
+                            None => {
+                                discard = true;
+                                let refused = {
+                                    let mut stats =
+                                        self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                                    stats.dropped += 1;
+                                    stats.dropped
+                                };
+                                if refused <= 8 {
+                                    self.store.log(&format!(
+                                        "путь B: туннеля нет — отклоняю соединение \
+                                         {}:{} → {}:{}, процесс {pid}",
+                                        home.source, local_port, key.remote, remote_port
+                                    ));
                                 }
                             }
                         }
                     }
-                } else if header.source() != home.source
-                    && !ipv4::stays_home(header.destination())
-                {
-                    if let Some((local_port, remote_port)) = header.ports() {
-                        let key = flows::Key {
-                            protocol: ipv4::PROTO_TCP,
-                            local_port,
-                            remote: header.destination(),
-                            remote_port,
-                        };
-                        self.note_other_source(header.source(), &key);
-                    }
+                }
+            } else if header.source() != home.source
+                && !ipv4::stays_home(header.destination())
+            {
+                if let Some((local_port, remote_port)) = header.ports() {
+                    let key = flows::Key {
+                        protocol: ipv4::PROTO_TCP,
+                        local_port,
+                        remote: header.destination(),
+                        remote_port,
+                    };
+                    self.note_other_source(header.source(), &key);
                 }
             }
+        }
 
-            if discard {
-                // Пакет не возвращается в сеть. Приложение увидит не отказ
-                // сразу, а молчание и потом истечение срока: отправить ему
-                // RST мы не можем, а домашним адресом пакет не уйдёт.
-                if self.stopping() {
-                    break;
-                }
-                continue;
-            }
-            if rewritten {
-                divert::fix_checksums(packet, &address);
-                let _ = &mut address;
-            }
-            if handle.send(packet, &address).is_err() {
-                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                stats.failed += 1;
-            }
-            if self.stopping() {
-                break;
-            }
+        if discard {
+            // Пакет не возвращается в сеть. Приложение увидит не отказ
+            // сразу, а молчание и потом истечение срока: отправить ему
+            // RST мы не можем, а домашним адресом пакет не уйдёт.
+            return;
+        }
+        if rewritten {
+            divert::fix_checksums(packet, &address);
+            let _ = &mut address;
+        }
+        if handle.send(packet, &address).is_err() {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.failed += 1;
         }
     }
 
@@ -3483,8 +4234,9 @@ impl Engine {
     }
 
     /// Динамическая ручка: пакеты живых потоков, в обе стороны.
-    fn pump_dynamic(&self) {
+    fn pump_dynamic(&self) -> Ended {
         let mut buffer = vec![0u8; divert::MAX_PACKET];
+        let mut receiving = Receiving::new("pathb-flow");
         // Ручка, которую сейчас читаем. Держится между оборотами цикла
         // намеренно: при перестройке фильтра старой ручке закрывают только
         // приём новых пакетов, а те, что уже лежат в её очереди, надо
@@ -3497,106 +4249,121 @@ impl Engine {
         while !self.stopping() {
             let handle = match &reading {
                 Some(handle) => handle.clone(),
-                None => match next_handle(&self.dynamic_retired, &self.dynamic) {
+                None => match next_handle(&self.dynamic_retired, &self.dynamic, &self.dynamic_changed, || {
+                    self.stopping()
+                }) {
                     Some(handle) => {
                         reading = Some(handle.clone());
                         handle
                     }
-                    None => {
-                        std::thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
+                    None => continue,
                 },
             };
             // Отказ приёма — обычное дело, а не ошибка: очередь старой
             // ручки дочитана, берём следующую. Если стоит та же самая и
-            // дочитывать больше нечего, она сломана, и крутиться на ней
-            // вхолостую нельзя.
-            let (length, mut address) = match handle.next_packet(&mut buffer) {
-                Ok(packet) => packet,
-                Err(_) => {
+            // дочитывать больше нечего, она сломана: повтор с паузой, а не
+            // кручение вхолостую, и в журнал (`Receiving::failed`).
+            let (length, address) = match handle.next_packet(&mut buffer) {
+                Ok(packet) => {
+                    receiving.received();
+                    packet
+                }
+                Err(code) => {
                     reading = None;
-                    let same = self.dynamic_retired.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-                        && self.current().is_some_and(|now| Arc::ptr_eq(&now, &handle));
+                    // Отдельными шагами: замок очереди и замок ячейки вместе
+                    // берутся только в порядке «ячейка, очередь» (`next_handle`).
+                    let drained = self.dynamic_retired.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                    let same = drained && self.current().is_some_and(|now| Arc::ptr_eq(&now, &handle));
                     if same {
-                        std::thread::sleep(Duration::from_millis(20));
+                        if let Some(ended) = receiving.failed(self, code) {
+                            return ended;
+                        }
                     }
                     continue;
                 }
             };
             let packet = &mut buffer[..length];
-            let place = self.place();
-            let mut rewritten = false;
-            let mut discard = false;
+            if let Some(ended) = receiving.guard(self, || self.on_dynamic(&handle, packet, address)) {
+                return ended;
+            }
+        }
+        Ended::Stopped
+    }
 
-            // Про пометку «подсунут» — см. статическую ручку: отсеивает нас
-            // от двойной подмены условие на адрес, а не флаг.
-            if let (Some(home), Some(mut header)) = (place.home(), ipv4::Header::new(packet)) {
-                let outbound = address.outbound();
-                if let Some((first, second)) = header.ports() {
-                    if outbound && header.source() == home.source {
-                        let key = flows::Key {
-                            protocol: header.protocol(),
-                            local_port: first,
-                            remote: header.destination(),
-                            remote_port: second,
-                        };
-                        if let Some(lane) = self.flow_tunnel(&key) {
-                            match place.tunnel().and(lane) {
-                                Some(tunnel) => {
-                                    header.set_source(tunnel);
-                                    rewritten = true;
-                                    let mut stats =
-                                        self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                                    stats.out_rewritten += 1;
-                                }
-                                // Поток был установлен через туннель, а
-                                // туннеля больше нет. Выпустить этот пакет
-                                // домашним адресом — та самая утечка, от
-                                // которой программа защищает.
-                                None => {
-                                    discard = true;
-                                    let mut stats =
-                                        self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                                    stats.dropped += 1;
-                                }
+    /// Один пакет живого потока: переписать адрес, если поток наш, и вернуть
+    /// в сеть.
+    fn on_dynamic(&self, handle: &divert::Handle, packet: &mut [u8], mut address: divert::Address) {
+        let place = self.place();
+        let mut rewritten = false;
+        let mut discard = false;
+
+        // Про пометку «подсунут» — см. статическую ручку: отсеивает нас
+        // от двойной подмены условие на адрес, а не флаг.
+        if let (Some(home), Some(mut header)) = (place.home(), ipv4::Header::new(packet)) {
+            let outbound = address.outbound();
+            if let Some((first, second)) = header.ports() {
+                if outbound && header.source() == home.source {
+                    let key = flows::Key {
+                        protocol: header.protocol(),
+                        local_port: first,
+                        remote: header.destination(),
+                        remote_port: second,
+                    };
+                    if let Some(lane) = self.flow_tunnel(&key) {
+                        match place.tunnel().and(lane) {
+                            Some(tunnel) => {
+                                header.set_source(tunnel);
+                                rewritten = true;
+                                let mut stats =
+                                    self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                                stats.out_rewritten += 1;
+                            }
+                            // Поток был установлен через туннель, а
+                            // туннеля больше нет. Выпустить этот пакет
+                            // домашним адресом — та самая утечка, от
+                            // которой программа защищает.
+                            None => {
+                                discard = true;
+                                let mut stats =
+                                    self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                                stats.dropped += 1;
                             }
                         }
-                    } else if !outbound
-                        && place.tunnel().is_some()
-                        && self.is_tunnel(header.destination())
-                    {
-                        let key = flows::Key {
-                            protocol: header.protocol(),
-                            local_port: second,
-                            remote: header.source(),
-                            remote_port: first,
-                        };
-                        if self.known(&key) {
-                            header.set_destination(home.source);
-                            address.set_interface(home.interface_index, 0);
-                            rewritten = true;
-                            let mut stats =
-                                self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                            stats.in_rewritten += 1;
-                        }
+                    }
+                } else if !outbound
+                    && place.tunnel().is_some()
+                    && self.is_tunnel(header.destination())
+                {
+                    let key = flows::Key {
+                        protocol: header.protocol(),
+                        local_port: second,
+                        remote: header.source(),
+                        remote_port: first,
+                    };
+                    if self.known(&key) {
+                        header.set_destination(home.source);
+                        address.set_interface(home.interface_index, 0);
+                        rewritten = true;
+                        let mut stats =
+                            self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                        stats.in_rewritten += 1;
                     }
                 }
             }
+        }
 
-            if discard {
-                continue;
-            }
-            if rewritten {
-                divert::fix_checksums(packet, &address);
-            } else {
-                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                stats.passed += 1;
-            }
-            if handle.send(packet, &address).is_err() {
-                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                stats.failed += 1;
-            }
+        if discard {
+            return;
+        }
+        if rewritten {
+            divert::fix_checksums(packet, &address);
+        } else {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.passed += 1;
+        }
+        if handle.send(packet, &address).is_err() {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.failed += 1;
         }
     }
 
@@ -3621,178 +4388,193 @@ impl Engine {
     ///
     /// Если слежение за заказчиками не поднялось, в туннель, как прежде,
     /// идёт весь DNS: лишнее имя в туннеле лучше имени мимо него.
-    fn pump_dns(&self, handle: &divert::Handle) {
+    fn pump_dns(&self, handle: &divert::Handle) -> Ended {
         let mut buffer = vec![0u8; divert::MAX_PACKET];
-        while let Ok((length, mut address)) = handle.next_packet(&mut buffer) {
-            let outbound = address.outbound();
-            let place = self.place();
-            let packet = &mut buffer[..length];
-            // Опоздавшие заказчики считаются здесь, а не в потоке событий:
-            // решить «наш ли» бывает долго, а тому потоку ждать нельзя.
-            self.count_late_names();
-            // Имя читается до правки заголовка: заодно это проверка, что
-            // перед нами запрос, а не что-то другое на том же порту.
-            let name = ipv4::udp_payload(packet).and_then(vpnsplit_net::dns::question_name);
-            let mut rewritten = false;
-
-            // Нет туннеля — имена не трогаем вовсе, и это сознательно.
-            // Запретить их все значило бы оборвать остальной трафик
-            // машины, который к нашему списку отношения не имеет; а нашим
-            // приложениям имена всё равно не помогут — их соединения
-            // отклоняются на статической ручке.
-            let (home, tunnel) = match place {
-                Place::Rewrite { home, tunnel } => (home, tunnel),
-                _ => {
-                    if handle.send(packet, &address).is_err() {
-                        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                        stats.failed += 1;
-                    }
-                    if self.stopping() {
-                        break;
-                    }
-                    continue;
+        let mut receiving = Receiving::new("pathb-dns");
+        loop {
+            let (length, address) = match handle.next_packet(&mut buffer) {
+                Ok(packet) => {
+                    receiving.received();
+                    packet
                 }
+                Err(code) => match receiving.failed(self, code) {
+                    Some(ended) => return ended,
+                    None => continue,
+                },
             };
+            let packet = &mut buffer[..length];
+            if let Some(ended) = receiving.guard(self, || self.on_dns(handle, packet, address)) {
+                return ended;
+            }
+            if self.stopping() {
+                return Ended::Stopped;
+            }
+        }
+    }
 
-            if let Some(mut header) = ipv4::Header::new(packet) {
-                if let Some((source_port, destination_port)) = header.ports() {
-                    if outbound
-                        && destination_port == 53
-                        && header.source() == home.source
-                        && header.destination() != self.resolver
-                    {
-                        // Локальные имена знает только роутер: уведи их в
-                        // туннель — и перестанет находиться всё в квартире.
-                        // Но у VPN со своим сервером имён такие имена свои:
-                        // для его приложений короткое имя — это машина на
-                        // работе. Поэтому, пока такие VPN есть, заказчик
-                        // выясняется и у локального имени.
-                        let local = name.as_deref().is_some_and(vpnsplit_net::dns::is_local);
-                        let ask_anyway = local
-                            && self.lanes.lock().unwrap_or_else(|e| e.into_inner()).any_resolver();
-                        match &name {
-                            Some(_) if local && !ask_anyway => {
+    /// Один пакет DNS: запрос — в туннель или домой, ответ — службе кеша.
+    fn on_dns(&self, handle: &divert::Handle, packet: &mut [u8], mut address: divert::Address) {
+        let outbound = address.outbound();
+        let place = self.place();
+        // Опоздавшие заказчики считаются здесь, а не в потоке событий:
+        // решить «наш ли» бывает долго, а тому потоку ждать нельзя.
+        self.count_late_names();
+        // Имя читается до правки заголовка: заодно это проверка, что
+        // перед нами запрос, а не что-то другое на том же порту.
+        let name = ipv4::udp_payload(packet).and_then(vpnsplit_net::dns::question_name);
+        let mut rewritten = false;
+
+        // Нет туннеля — имена не трогаем вовсе, и это сознательно.
+        // Запретить их все значило бы оборвать остальной трафик
+        // машины, который к нашему списку отношения не имеет; а нашим
+        // приложениям имена всё равно не помогут — их соединения
+        // отклоняются на статической ручке.
+        let (home, tunnel) = match place {
+            Place::Rewrite { home, tunnel } => (home, tunnel),
+            _ => {
+                if handle.send(packet, &address).is_err() {
+                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                    stats.failed += 1;
+                }
+                return;
+            }
+        };
+
+        if let Some(mut header) = ipv4::Header::new(packet) {
+            if let Some((source_port, destination_port)) = header.ports() {
+                if outbound
+                    && destination_port == 53
+                    && header.source() == home.source
+                    && header.destination() != self.resolver
+                {
+                    // Локальные имена знает только роутер: уведи их в
+                    // туннель — и перестанет находиться всё в квартире.
+                    // Но у VPN со своим сервером имён такие имена свои:
+                    // для его приложений короткое имя — это машина на
+                    // работе. Поэтому, пока такие VPN есть, заказчик
+                    // выясняется и у локального имени.
+                    let local = name.as_deref().is_some_and(vpnsplit_net::dns::is_local);
+                    let ask_anyway = local
+                        && self.lanes.lock().unwrap_or_else(|e| e.into_inner()).any_resolver();
+                    match &name {
+                        Some(_) if local && !ask_anyway => {
+                            let mut stats =
+                                self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                            stats.dns_local += 1;
+                        }
+                        Some(name) => {
+                            // Чьё имя. Без слежения за заказчиками
+                            // выбирать не из чего — тогда, как раньше,
+                            // в туннель идут все.
+                            let owner = if self.names_live.load(Ordering::Acquire) {
+                                Some(self.name_owner(name, source_port))
+                            } else {
+                                None
+                            };
+                            let verdict = owner.map(|(verdict, _)| verdict);
+                            // Куда: туннель и сервер имён — по правилу
+                            // заказчика.
+                            let route = match owner {
+                                None => Some((tunnel, self.resolver)),
+                                Some((verdict, pid)) if verdict.ours() => {
+                                    self.name_route(pid, tunnel)
+                                }
+                                Some(_) => None,
+                            }
+                            // Локальное имя — только серверу имён своего
+                            // VPN: общий публичный его не знает.
+                            .filter(|(_, resolver)| !local || *resolver != self.resolver);
+                            if let Some((tunnel, resolver)) = route {
+                                let server = header.destination();
+                                header.set_source(tunnel);
+                                header.set_destination(resolver);
+                                rewritten = true;
+                                let mut pending =
+                                    self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                                pending.retain(|_, sent| sent.at.elapsed() < DNS_MEMORY);
+                                pending.insert(
+                                    source_port,
+                                    SentName { server, resolver, tunnel, at: Instant::now() },
+                                );
+                                let mut stats =
+                                    self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                                stats.dns_sent += 1;
+                                if verdict == Some(NameOwner::OwnSocket) {
+                                    stats.dns_own += 1;
+                                }
+                            } else if local {
                                 let mut stats =
                                     self.stats.lock().unwrap_or_else(|e| e.into_inner());
                                 stats.dns_local += 1;
-                            }
-                            Some(name) => {
-                                // Чьё имя. Без слежения за заказчиками
-                                // выбирать не из чего — тогда, как раньше,
-                                // в туннель идут все.
-                                let owner = if self.names_live.load(Ordering::Acquire) {
-                                    Some(self.name_owner(name, source_port))
-                                } else {
-                                    None
+                            } else if verdict.is_some_and(NameOwner::ours) {
+                                // Имя наше, а вести его некуда:
+                                // подключение правила не поднято. Оно
+                                // уходит домашнему серверу, как уходят
+                                // все имена, пока туннеля нет; сами
+                                // соединения при этом отклоняются.
+                                let mut stats =
+                                    self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                                stats.dns_home += 1;
+                            } else {
+                                let owner = verdict;
+                                self.asked
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .went_home(name, Instant::now());
+                                let nobody = {
+                                    let mut stats =
+                                        self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                                    if owner == Some(NameOwner::Nobody) {
+                                        stats.dns_nobody += 1;
+                                        Some(stats.dns_nobody)
+                                    } else {
+                                        stats.dns_home += 1;
+                                        None
+                                    }
                                 };
-                                let verdict = owner.map(|(verdict, _)| verdict);
-                                // Куда: туннель и сервер имён — по правилу
-                                // заказчика.
-                                let route = match owner {
-                                    None => Some((tunnel, self.resolver)),
-                                    Some((verdict, pid)) if verdict.ours() => {
-                                        self.name_route(pid, tunnel)
-                                    }
-                                    Some(_) => None,
-                                }
-                                // Локальное имя — только серверу имён своего
-                                // VPN: общий публичный его не знает.
-                                .filter(|(_, resolver)| !local || *resolver != self.resolver);
-                                if let Some((tunnel, resolver)) = route {
-                                    let server = header.destination();
-                                    header.set_source(tunnel);
-                                    header.set_destination(resolver);
-                                    rewritten = true;
-                                    let mut pending =
-                                        self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                                    pending.retain(|_, sent| sent.at.elapsed() < DNS_MEMORY);
-                                    pending.insert(
-                                        source_port,
-                                        SentName { server, resolver, tunnel, at: Instant::now() },
-                                    );
-                                    let mut stats =
-                                        self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                                    stats.dns_sent += 1;
-                                    if verdict == Some(NameOwner::OwnSocket) {
-                                        stats.dns_own += 1;
-                                    }
-                                } else if local {
-                                    let mut stats =
-                                        self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                                    stats.dns_local += 1;
-                                } else if verdict.is_some_and(NameOwner::ours) {
-                                    // Имя наше, а вести его некуда:
-                                    // подключение правила не поднято. Оно
-                                    // уходит домашнему серверу, как уходят
-                                    // все имена, пока туннеля нет; сами
-                                    // соединения при этом отклоняются.
-                                    let mut stats =
-                                        self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                                    stats.dns_home += 1;
-                                } else {
-                                    let owner = verdict;
-                                    self.asked
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .went_home(name, Instant::now());
-                                    let nobody = {
-                                        let mut stats =
-                                            self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                                        if owner == Some(NameOwner::Nobody) {
-                                            stats.dns_nobody += 1;
-                                            Some(stats.dns_nobody)
-                                        } else {
-                                            stats.dns_home += 1;
-                                            None
-                                        }
-                                    };
-                                    if nobody.is_some_and(|count| count <= 8) {
-                                        self.store.log(&format!(
-                                            "путь B: у имени {name} заказчика не нашлось — \
-                                             оставлено домашнему серверу"
-                                        ));
-                                    }
+                                if nobody.is_some_and(|count| count <= 8) {
+                                    self.store.log(&format!(
+                                        "путь B: у имени {name} заказчика не нашлось — \
+                                         оставлено домашнему серверу"
+                                    ));
                                 }
                             }
-                            // Не запрос с вопросом — не наше дело.
-                            None => {}
                         }
-                    } else if !outbound && source_port == 53 {
-                        // Ответ принимаем только на тот порт, с которого
-                        // сами отправляли запрос. Иначе мы переписали бы и
-                        // ответы хуку пути A: он ходит к тому же серверу.
-                        let server = {
-                            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                            pending
-                                .get(&destination_port)
-                                .filter(|sent| {
-                                    sent.resolver == header.source()
-                                        && sent.tunnel == header.destination()
-                                })
-                                .map(|sent| sent.server)
-                        };
-                        if let Some(server) = server {
-                            header.set_source(server);
-                            header.set_destination(home.source);
-                            address.set_interface(home.interface_index, 0);
-                            rewritten = true;
-                            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                            stats.dns_back += 1;
-                        }
+                        // Не запрос с вопросом — не наше дело.
+                        None => {}
+                    }
+                } else if !outbound && source_port == 53 {
+                    // Ответ принимаем только на тот порт, с которого
+                    // сами отправляли запрос. Иначе мы переписали бы и
+                    // ответы хуку пути A: он ходит к тому же серверу.
+                    let server = {
+                        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        pending
+                            .get(&destination_port)
+                            .filter(|sent| {
+                                sent.resolver == header.source()
+                                    && sent.tunnel == header.destination()
+                            })
+                            .map(|sent| sent.server)
+                    };
+                    if let Some(server) = server {
+                        header.set_source(server);
+                        header.set_destination(home.source);
+                        address.set_interface(home.interface_index, 0);
+                        rewritten = true;
+                        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                        stats.dns_back += 1;
                     }
                 }
             }
+        }
 
-            if rewritten {
-                divert::fix_checksums(packet, &address);
-            }
-            if handle.send(packet, &address).is_err() {
-                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                stats.failed += 1;
-            }
-            if self.stopping() {
-                break;
-            }
+        if rewritten {
+            divert::fix_checksums(packet, &address);
+        }
+        if handle.send(packet, &address).is_err() {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.failed += 1;
         }
     }
 
@@ -3810,65 +4592,84 @@ impl Engine {
     /// Один порт на двоих (общий доступ к порту) здесь не различается:
     /// хозяином считается занявший последним. На деле порт делят слушатели
     /// рассылок, а рассылки до нас не доходят — их отсекает фильтр.
-    fn watch_sockets(&self, handle: &divert::Handle) {
-        let mut seen = 0usize;
-        while let Ok(address) = handle.next() {
-            if self.stopping() {
-                break;
-            }
-            let Some(socket) = address.socket().copied() else {
-                continue;
+    fn watch_sockets(&self, handle: &divert::Handle) -> Ended {
+        let mut recorded = 0usize;
+        let mut receiving = Receiving::new("pathb-sockets");
+        loop {
+            let address = match handle.next() {
+                Ok(address) => {
+                    receiving.received();
+                    address
+                }
+                Err(code) => match receiving.failed(self, code) {
+                    Some(ended) => return ended,
+                    None => continue,
+                },
             };
-            // Соединения TCP только считаются: кто сколько открыл и куда.
-            // С этим числом потом сверяется, сколько из них мы увели. Дубль
-            // с процессом 4 (см. ниже) не считается — иначе у System набегал
-            // бы счёт чужих соединений.
-            if socket.protocol == ipv4::PROTO_TCP {
-                if socket.process_id != 4
-                    && divert::describe_event(address.event()) == "connect"
-                {
-                    let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-                    note(seen.entry(socket.process_id).or_default(), address.remote());
-                }
-                continue;
+            if self.stopping() {
+                return Ended::Stopped;
             }
-            if socket.protocol != ipv4::PROTO_UDP || socket.local_port == 0 {
-                continue;
+            if let Some(ended) = receiving.guard(self, || self.on_socket(&address, &mut recorded)) {
+                return ended;
             }
-            if !matches!(divert::describe_event(address.event()), "bind" | "connect") {
-                continue;
+        }
+    }
+
+    /// Одно событие сокета. `recorded` — сколько событий UDP записано: по
+    /// нему изредка чистится память о портах.
+    fn on_socket(&self, address: &divert::Address, recorded: &mut usize) {
+        let Some(socket) = address.socket().copied() else {
+            return;
+        };
+        // Соединения TCP только считаются: кто сколько открыл и куда.
+        // С этим числом потом сверяется, сколько из них мы увели. Дубль
+        // с процессом 4 (см. ниже) не считается — иначе у System набегал
+        // бы счёт чужих соединений.
+        if socket.protocol == ipv4::PROTO_TCP {
+            if socket.process_id != 4
+                && divert::describe_event(address.event()) == "connect"
+            {
+                let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+                note(seen.entry(socket.process_id).or_default(), address.remote());
             }
-            // Каждое событие сокета на этой машине приходит дважды: второй
-            // раз с процессом 4 (System) — так ещё с Этапа 11a. Поверь мы
-            // дублю, он затёр бы настоящего хозяина, и решение зависело бы
-            // от того, какое из двух событий успело раньше. Ровно это и
-            // случилось при первой проверке UDP: порт признавался нашим
-            // раз из трёх.
-            //
-            // Событий процесса 4 не слушаем вовсе. Если порт и вправду
-            // держит ядро, об этом скажет таблица сокетов: пакет с порта,
-            // о котором нет записи, идёт к ней.
-            if socket.process_id == 4 {
-                continue;
+            return;
+        }
+        if socket.protocol != ipv4::PROTO_UDP || socket.local_port == 0 {
+            return;
+        }
+        if !matches!(divert::describe_event(address.event()), "bind" | "connect") {
+            return;
+        }
+        // Каждое событие сокета на этой машине приходит дважды: второй
+        // раз с процессом 4 (System) — так ещё с Этапа 11a. Поверь мы
+        // дублю, он затёр бы настоящего хозяина, и решение зависело бы
+        // от того, какое из двух событий успело раньше. Ровно это и
+        // случилось при первой проверке UDP: порт признавался нашим
+        // раз из трёх.
+        //
+        // Событий процесса 4 не слушаем вовсе. Если порт и вправду
+        // держит ядро, об этом скажет таблица сокетов: пакет с порта,
+        // о котором нет записи, идёт к ней.
+        if socket.process_id == 4 {
+            return;
+        }
+        let now = Instant::now();
+        let mut ports = self.udp_ports.lock().unwrap_or_else(|e| e.into_inner());
+        match ports.get(&socket.local_port) {
+            // Тот же хозяин — знание не изменилось, решение остаётся.
+            Some(port) if port.pid == socket.process_id => {}
+            _ => {
+                ports.insert(
+                    socket.local_port,
+                    UdpPort { pid: socket.process_id, ours: None, checked: now, used: now, direct: None },
+                );
             }
-            let now = Instant::now();
-            let mut ports = self.udp_ports.lock().unwrap_or_else(|e| e.into_inner());
-            match ports.get(&socket.local_port) {
-                // Тот же хозяин — знание не изменилось, решение остаётся.
-                Some(port) if port.pid == socket.process_id => {}
-                _ => {
-                    ports.insert(
-                        socket.local_port,
-                        UdpPort { pid: socket.process_id, ours: None, checked: now, used: now, direct: None },
-                    );
-                }
-            }
-            // Записей не больше, чем портов, но держать сведения о давно
-            // закрытых сокетах незачем.
-            seen += 1;
-            if seen.is_multiple_of(512) {
-                ports.retain(|_, port| port.used.elapsed() < UDP_IDLE);
-            }
+        }
+        // Записей не больше, чем портов, но держать сведения о давно
+        // закрытых сокетах незачем.
+        *recorded += 1;
+        if recorded.is_multiple_of(512) {
+            ports.retain(|_, port| port.used.elapsed() < UDP_IDLE);
         }
     }
 
@@ -4016,72 +4817,91 @@ impl Engine {
 
     /// Ручка UDP: весь исходящий UDP наружу. Наше — в туннель, чужое —
     /// обратно в сеть как было.
-    fn pump_udp_out(&self, handle: &divert::Handle) {
+    fn pump_udp_out(&self, handle: &divert::Handle) -> Ended {
         let mut buffer = vec![0u8; divert::MAX_PACKET];
-        while let Ok((length, address)) = handle.next_packet(&mut buffer) {
+        let mut receiving = Receiving::new("pathb-udp-out");
+        loop {
+            let (length, address) = match handle.next_packet(&mut buffer) {
+                Ok(packet) => {
+                    receiving.received();
+                    packet
+                }
+                Err(code) => match receiving.failed(self, code) {
+                    Some(ended) => return ended,
+                    None => continue,
+                },
+            };
             let packet = &mut buffer[..length];
-            let place = self.place();
-            let mut rewritten = false;
-            let mut discard = false;
+            if let Some(ended) = receiving.guard(self, || self.on_udp_out(handle, packet, address)) {
+                return ended;
+            }
+            if self.stopping() {
+                return Ended::Stopped;
+            }
+        }
+    }
 
-            // Хвосты разрезанных дейтаграмм портов не несут, и опознать их
-            // нечем — они проходят как есть. Это известное ограничение.
-            if let (Some(home), Some(mut header)) = (place.home(), ipv4::Header::new(packet)) {
-                if header.source() == home.source {
-                    if let Some((local_port, remote_port)) = header.ports() {
-                        match self.udp_ours(local_port, header.destination(), remote_port) {
-                            Some(true) => match place.tunnel().and(self.udp_tunnel(local_port)) {
-                                Some(tunnel) => {
-                                    header.set_source(tunnel);
-                                    rewritten = true;
-                                }
-                                // Туннеля нет, но правило велит без VPN
-                                // напрямую: пакет уходит как есть. Порт при
-                                // этом остаётся нашим — когда VPN вернётся,
-                                // следующий же пакет уйдёт в туннель.
-                                None if self.port_goes_direct(local_port) => {
-                                    self.stats.lock().unwrap_or_else(|e| e.into_inner()).bypassed += 1;
-                                }
-                                // Туннеля нет: пакет не возвращаем.
-                                None => discard = true,
-                            },
-                            Some(false) => {}
-                            // Хозяин неизвестен — таблица не прочиталась:
-                            // своё могло бы уйти домой, пакет не возвращаем.
+    /// Один исходящий пакет UDP: наш — в туннель, чужой — как был.
+    fn on_udp_out(&self, handle: &divert::Handle, packet: &mut [u8], address: divert::Address) {
+        let place = self.place();
+        let mut rewritten = false;
+        let mut discard = false;
+
+        // Хвосты разрезанных дейтаграмм портов не несут, и опознать их
+        // нечем — они проходят как есть. Это известное ограничение.
+        if let (Some(home), Some(mut header)) = (place.home(), ipv4::Header::new(packet)) {
+            if header.source() == home.source {
+                if let Some((local_port, remote_port)) = header.ports() {
+                    match self.udp_ours(local_port, header.destination(), remote_port) {
+                        Some(true) => match place.tunnel().and(self.udp_tunnel(local_port)) {
+                            Some(tunnel) => {
+                                header.set_source(tunnel);
+                                rewritten = true;
+                            }
+                            // Туннеля нет, но правило велит без VPN
+                            // напрямую: пакет уходит как есть. Порт при
+                            // этом остаётся нашим — когда VPN вернётся,
+                            // следующий же пакет уйдёт в туннель.
+                            None if self.port_goes_direct(local_port) => {
+                                self.stats.lock().unwrap_or_else(|e| e.into_inner()).bypassed += 1;
+                            }
+                            // Туннеля нет: пакет не возвращаем.
                             None => discard = true,
-                        }
+                        },
+                        Some(false) => {}
+                        // Хозяин неизвестен — таблица не прочиталась:
+                        // своё могло бы уйти домой, пакет не возвращаем.
+                        None => discard = true,
                     }
                 }
             }
+        }
 
-            {
+        {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            if discard {
+                stats.dropped += 1;
+            } else if rewritten {
+                stats.udp_out += 1;
+            } else {
+                stats.udp_passed += 1;
+            }
+        }
+        if !discard {
+            if rewritten {
+                divert::fix_checksums(packet, &address);
+            }
+            if handle.send(packet, &address).is_err() {
                 let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                if discard {
-                    stats.dropped += 1;
-                } else if rewritten {
-                    stats.udp_out += 1;
-                } else {
-                    stats.udp_passed += 1;
-                }
-            }
-            if !discard {
-                if rewritten {
-                    divert::fix_checksums(packet, &address);
-                }
-                if handle.send(packet, &address).is_err() {
-                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                    stats.failed += 1;
-                }
-            }
-            if self.stopping() {
-                break;
+                stats.failed += 1;
             }
         }
     }
 
     /// Обратное направление UDP: ответы, пришедшие на адрес туннеля.
-    fn pump_udp_in(&self) {
+    fn pump_udp_in(&self) -> Ended {
         let mut buffer = vec![0u8; divert::MAX_PACKET];
+        let mut receiving = Receiving::new("pathb-udp-in");
         // Ручка, которую читаем, держится между оборотами — как в
         // `pump_dynamic`: при замене старой закрывают только приём новых
         // пакетов, а ответы в её очереди надо дочитать и доставить. Бери мы
@@ -4091,25 +4911,29 @@ impl Engine {
         while !self.stopping() {
             let handle = match &reading {
                 Some(handle) => handle.clone(),
-                None => match next_handle(&self.udp_in_retired, &self.udp_in) {
+                None => match next_handle(&self.udp_in_retired, &self.udp_in, &self.udp_in_changed, || {
+                    self.stopping()
+                }) {
                     Some(handle) => {
                         reading = Some(handle.clone());
                         handle
                     }
-                    None => {
-                        std::thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
+                    None => continue,
                 },
             };
-            let (length, mut address) = match handle.next_packet(&mut buffer) {
-                Ok(packet) => packet,
-                Err(_) => {
+            let (length, address) = match handle.next_packet(&mut buffer) {
+                Ok(packet) => {
+                    receiving.received();
+                    packet
+                }
+                Err(code) => {
                     // Очередь дочитана — возьмём следующую ручку. Но если в
                     // ячейке всё та же и дочитывать больше нечего, она
-                    // сломана, и крутиться на ней вхолостую нельзя.
+                    // сломана: повтор с паузой и строка в журнал, а не
+                    // кручение вхолостую (`Receiving::failed`).
                     reading = None;
-                    let same = self.udp_in_retired.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                    let drained = self.udp_in_retired.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                    let same = drained
                         && self
                             .udp_in
                             .lock()
@@ -4117,47 +4941,57 @@ impl Engine {
                             .as_ref()
                             .is_some_and(|now| Arc::ptr_eq(now, &handle));
                     if same {
-                        std::thread::sleep(Duration::from_millis(20));
+                        if let Some(ended) = receiving.failed(self, code) {
+                            return ended;
+                        }
                     }
                     continue;
                 }
             };
             let packet = &mut buffer[..length];
-            // Настоящее положение, а не проверка отказа: под проверкой
-            // туннель на месте, и ответы, уже идущие по нему, надо доставить.
-            let place = *self.place.lock().unwrap_or_else(|e| e.into_inner());
-            let mut rewritten = false;
-            if let (Place::Rewrite { home, .. }, Some(mut header)) =
-                (place, ipv4::Header::new(packet))
-            {
-                if self.is_tunnel(header.destination()) {
-                    if let Some((_, local_port)) = header.ports() {
-                        // Сюда же приходят ответы приложениям пути A: их
-                        // сокеты привязаны к туннелю. Чужой порт не трогаем.
-                        let ours = self
-                            .udp_ports
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&local_port)
-                            .is_some_and(|port| {
-                                port.ours == Some(true) && port.used.elapsed() < UDP_IDLE
-                            });
-                        if ours {
-                            header.set_destination(home.source);
-                            address.set_interface(home.interface_index, 0);
-                            rewritten = true;
-                        }
+            if let Some(ended) = receiving.guard(self, || self.on_udp_in(&handle, packet, address)) {
+                return ended;
+            }
+        }
+        Ended::Stopped
+    }
+
+    /// Один ответ UDP на адрес туннеля: нашему порту — на домашний адрес.
+    fn on_udp_in(&self, handle: &divert::Handle, packet: &mut [u8], mut address: divert::Address) {
+        // Настоящее положение, а не проверка отказа: под проверкой
+        // туннель на месте, и ответы, уже идущие по нему, надо доставить.
+        let place = *self.place.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rewritten = false;
+        if let (Place::Rewrite { home, .. }, Some(mut header)) =
+            (place, ipv4::Header::new(packet))
+        {
+            if self.is_tunnel(header.destination()) {
+                if let Some((_, local_port)) = header.ports() {
+                    // Сюда же приходят ответы приложениям пути A: их
+                    // сокеты привязаны к туннелю. Чужой порт не трогаем.
+                    let ours = self
+                        .udp_ports
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&local_port)
+                        .is_some_and(|port| {
+                            port.ours == Some(true) && port.used.elapsed() < UDP_IDLE
+                        });
+                    if ours {
+                        header.set_destination(home.source);
+                        address.set_interface(home.interface_index, 0);
+                        rewritten = true;
                     }
                 }
             }
-            if rewritten {
-                divert::fix_checksums(packet, &address);
-                self.stats.lock().unwrap_or_else(|e| e.into_inner()).udp_in += 1;
-            }
-            if handle.send(packet, &address).is_err() {
-                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                stats.failed += 1;
-            }
+        }
+        if rewritten {
+            divert::fix_checksums(packet, &address);
+            self.stats.lock().unwrap_or_else(|e| e.into_inner()).udp_in += 1;
+        }
+        if handle.send(packet, &address).is_err() {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.failed += 1;
         }
     }
 
@@ -4170,45 +5004,63 @@ impl Engine {
     }
 
     /// Наблюдение за потоками: закрылся — снимаем правило.
-    fn watch_flows(&self, handle: &divert::Handle) {
-        while let Ok(address) = handle.next() {
-            if self.stopping() {
-                break;
-            }
-            let Some(socket) = address.socket().copied() else {
-                continue;
-            };
-            if divert::describe_event(address.event()) != "поток закрыт" {
-                continue;
-            }
-            // Сокет двойного режима сообщает адрес IPv4 как `::ffff:a.b.c.d`,
-            // а на проводе это обычный IPv4 и в таблице он под IPv4 — без
-            // этого его закрытие таблицы не достигало бы и запись ждала бы
-            // уборки.
-            let remote = match address.remote() {
-                std::net::IpAddr::V4(remote) => remote,
-                std::net::IpAddr::V6(remote) => match remote.to_ipv4_mapped() {
-                    Some(remote) => remote,
+    fn watch_flows(&self, handle: &divert::Handle) -> Ended {
+        let mut receiving = Receiving::new("pathb-watch");
+        loop {
+            let address = match handle.next() {
+                Ok(address) => {
+                    receiving.received();
+                    address
+                }
+                Err(code) => match receiving.failed(self, code) {
+                    Some(ended) => return ended,
                     None => continue,
                 },
             };
-            let key = flows::Key {
-                protocol: socket.protocol,
-                local_port: socket.local_port,
-                remote,
-                remote_port: socket.remote_port,
-            };
-            let removed = {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.table.closed(&key)
-            };
-            if removed {
-                {
-                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-                    stats.flows_closed += 1;
-                }
-                self.rebuild();
+            if self.stopping() {
+                return Ended::Stopped;
             }
+            if let Some(ended) = receiving.guard(self, || self.on_flow_event(&address)) {
+                return ended;
+            }
+        }
+    }
+
+    /// Одно событие потока: закрылся наш — снять его из фильтра.
+    fn on_flow_event(&self, address: &divert::Address) {
+        let Some(socket) = address.socket().copied() else {
+            return;
+        };
+        if divert::describe_event(address.event()) != "поток закрыт" {
+            return;
+        }
+        // Сокет двойного режима сообщает адрес IPv4 как `::ffff:a.b.c.d`,
+        // а на проводе это обычный IPv4 и в таблице он под IPv4 — без
+        // этого его закрытие таблицы не достигало бы и запись ждала бы
+        // уборки.
+        let remote = match address.remote() {
+            std::net::IpAddr::V4(remote) => remote,
+            std::net::IpAddr::V6(remote) => match remote.to_ipv4_mapped() {
+                Some(remote) => remote,
+                None => return,
+            },
+        };
+        let key = flows::Key {
+            protocol: socket.protocol,
+            local_port: socket.local_port,
+            remote,
+            remote_port: socket.remote_port,
+        };
+        let removed = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.table.closed(&key)
+        };
+        if removed {
+            {
+                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                stats.flows_closed += 1;
+            }
+            self.rebuild();
         }
     }
 }
@@ -4283,7 +5135,17 @@ pub fn describe(stats: &Stats) -> String {
         stats.udp_lookups,
         stats.udp_unknown
     );
-    line + &waits + "; " + &names_line(stats)
+    // Сбои потоков перехвата — только когда они были: в обычный день это
+    // нули, а строка и так длинная.
+    let faults = if stats.recv_failures > 0 || stats.packet_panics > 0 {
+        format!(
+            "; сбоев приёма с ручек {}, пакетов, уронивших разбор, {}",
+            stats.recv_failures, stats.packet_panics
+        )
+    } else {
+        String::new()
+    };
+    line + &waits + &faults + "; " + &names_line(stats)
 }
 
 /// Что стало с именами: чьи ушли в туннель, чьи остались дома и чего это
@@ -4420,6 +5282,75 @@ mod tests {
         assert_eq!(asked.late, vec![(100, "leaked.example".to_owned())]);
     }
 
+    fn stopped(ours: bool, awaited: bool) -> Stopped {
+        Stopped { at: Instant::now(), ours, rule: None, awaited }
+    }
+
+    /// Заказчик имени, который спросил и вышел, судится по памяти о нём, без
+    /// снимка и без ожидания события о запуске, — но «чужой» только после
+    /// того, как событие о запуске для номера один раз ждали.
+    #[test]
+    fn a_dead_asker_is_judged_by_what_is_remembered_about_him() {
+        let never = || -> bool { panic!("систему спрашивать незачем") };
+        // Был нашим — наш, жив номер или нет; систему не спрашиваем.
+        assert_eq!(stopped_verdict(&stopped(true, false), false, never), Some(true));
+        assert_eq!(stopped_verdict(&stopped(true, true), false, never), Some(true));
+        // Номер уже в родословной (новый хозяин принят по родителям).
+        assert_eq!(stopped_verdict(&stopped(false, false), true, never), Some(true));
+        // Чужой и мёртвый, но события о запуске ещё не ждали: так же
+        // выглядит и новый хозяин номера, вышедший раньше своего события, —
+        // судить как обычно, один раз.
+        assert_eq!(stopped_verdict(&stopped(false, false), false, never), None);
+        // Ждали — чужой, сразу.
+        assert_eq!(stopped_verdict(&stopped(false, true), false, || false), Some(false));
+        // Номер у нового, работающего процесса — его судят как обычно.
+        assert_eq!(stopped_verdict(&stopped(false, true), false, || true), None);
+    }
+
+    #[test]
+    fn the_start_of_a_dead_process_is_awaited_once() {
+        let never = || -> bool { panic!("систему спрашивать незачем") };
+        // Номер не освобождался — обычное ожидание, и систему не спрашиваем.
+        assert!(worth_waiting(None, never));
+        // Освобождён, ещё не ждали — ждём один раз: событие нового хозяина,
+        // уже вышедшего, может быть в пути.
+        assert!(worth_waiting(Some(&stopped(false, false)), never));
+        // Ждали, процесса нет — второго ожидания нет.
+        assert!(!worth_waiting(Some(&stopped(false, true)), || false));
+        // Ждали, но номер занят работающим процессом — его событие ждём.
+        assert!(worth_waiting(Some(&stopped(false, true)), || true));
+    }
+
+    /// Мёртвого заказчика `name_verdict` не запоминает, и без памяти на
+    /// время запроса каждый круг ожидания судил бы его заново.
+    #[test]
+    fn each_asker_is_judged_once_per_name_request() {
+        use std::cell::RefCell;
+        let calls = RefCell::new(Vec::new());
+        let judge = |pid: u32| {
+            calls.borrow_mut().push(pid);
+            if pid == 30 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            pid == 30
+        };
+        let mut judged = Judged::default();
+        assert_eq!(judged.first_ours(&[10, 20], judge), None);
+        let first = judged.took;
+        // Второй круг: прежних не судим, новый наш — найден и посчитан.
+        assert_eq!(judged.first_ours(&[10, 20, 30], judge), Some(30));
+        assert!(judged.took >= first + Duration::from_millis(5), "{:?}", judged.took);
+        let after = judged.took;
+        // Третий круг: решения все известны, время не копится.
+        assert_eq!(judged.first_ours(&[10, 30, 20], judge), Some(30));
+        assert_eq!(judged.took, after);
+        assert_eq!(*calls.borrow(), vec![10, 20, 30]);
+        // Первый наш останавливает перебор: за ним никого не судим.
+        let mut fresh = Judged::default();
+        assert_eq!(fresh.first_ours(&[30, 40], judge), Some(30));
+        assert_eq!(*calls.borrow(), vec![10, 20, 30, 30]);
+    }
+
     #[test]
     fn only_two_of_the_four_answers_send_a_name_into_the_tunnel() {
         assert!(NameOwner::OwnSocket.ours());
@@ -4505,5 +5436,114 @@ mod tests {
             Ok(()) => panic!("бессмыслица принята за фильтр"),
             Err(e) => println!("отказ, как и должно: {e}"),
         }
+    }
+
+    /// Ошибка приёма раньше молча заканчивала поток, а ручка оставалась
+    /// открытой: всё, что она ловит, у машины пропадало.
+    #[test]
+    fn a_receive_error_is_retried_with_a_growing_pause_then_given_up() {
+        // При остановке любой код — штатный конец, в том числе 232.
+        assert_eq!(after_recv_error(ERROR_NO_DATA, true, 1), AfterRecv::Stop);
+        assert_eq!(after_recv_error(6, true, RECV_FAILURES_MAX), AfterRecv::Stop);
+        // 232 без остановки: приём закрыли не мы, ждать из ручки нечего.
+        assert_eq!(after_recv_error(ERROR_NO_DATA, false, 1), AfterRecv::GiveUp);
+        // Прочие — повтор с паузой, растущей до предела, потом поломка.
+        let mut pauses = Vec::new();
+        for failures in 1..RECV_FAILURES_MAX {
+            match after_recv_error(6, false, failures) {
+                AfterRecv::Retry(pause) => pauses.push(pause),
+                other => panic!("неудача {failures}: ждали повтора, вышло {other:?}"),
+            }
+        }
+        assert_eq!(after_recv_error(6, false, RECV_FAILURES_MAX), AfterRecv::GiveUp);
+        assert_eq!(pauses[0], Duration::from_millis(10));
+        assert!(pauses.windows(2).all(|pair| pair[0] <= pair[1]), "{pauses:?}");
+        assert!(pauses.iter().all(|pause| *pause <= Duration::from_millis(500)));
+        // Перехват без читателя стоит не дольше пары секунд.
+        let total: Duration = pauses.iter().sum();
+        assert!(total <= Duration::from_secs(2), "{total:?}");
+        // Пауза не переполняется и на огромном счёте.
+        assert_eq!(recv_pause(u32::MAX), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn repeated_faults_are_logged_sparsely() {
+        let logged: Vec<u64> = (1..=40).filter(|&count| worth_logging(count)).collect();
+        assert_eq!(logged, vec![1, 2, 3, 4, 8, 16, 32]);
+    }
+
+    /// Паника в разборе пакета ловится, считается подряд и за жизнь потока;
+    /// удачный разбор обнуляет счёт подряд. Обработчик паник службы молчит
+    /// о повторных — по той же частоте, что и строки о выброшенных пакетах.
+    #[test]
+    fn a_panicking_packet_is_caught_and_counted() {
+        let mut receiving = Receiving::new("проба");
+        assert!(!panic_muted(), "вне разбора обработчик паник не молчит");
+        assert_eq!(receiving.caught(|| assert!(!panic_muted())), None);
+        assert_eq!(receiving.caught(|| panic!("первая")), Some("первая".to_owned()));
+        assert_eq!(
+            receiving.caught(|| panic!("{}", String::from("вторая"))),
+            Some("вторая".to_owned())
+        );
+        assert_eq!((receiving.panics_in_row, receiving.panics_total), (2, 2));
+        // После поимки флаг разбора снят: чужая паника в этом потоке
+        // журнала не лишится.
+        assert!(!panic_muted());
+        receiving.caught(|| {});
+        assert_eq!((receiving.panics_in_row, receiving.panics_total), (0, 2));
+
+        // Третья — ещё в журнал, пятая — уже нет.
+        receiving.caught(|| assert!(!panic_muted(), "о третьей обработчик говорит"));
+        receiving.panics_total = 4;
+        receiving.caught(|| assert!(panic_muted(), "о пятой обработчик молчит"));
+
+        // Подряд до предела — поток сломан.
+        for _ in 0..PANICS_IN_ROW_MAX {
+            assert!(!receiving.exhausted());
+            receiving.caught(|| panic!("снова"));
+        }
+        assert!(receiving.exhausted());
+    }
+
+    #[test]
+    fn a_panic_without_text_is_named_so() {
+        let payload: Box<dyn std::any::Any + Send> = Box::new(42u32);
+        assert_eq!(panic_text(&*payload), "без текста");
+    }
+
+    /// Служба узнаёт о поломке раньше, чем отпущены ручки сломавшегося
+    /// потока: пока она ставит запреты, пакеты ждут в очереди, а не уходят
+    /// мимо перехвата. Узнаёт один раз, а второй сломавшийся поток
+    /// отпускает свои ручки только после её доклада.
+    #[test]
+    fn the_service_hears_of_a_breakdown_before_the_handles_are_released() {
+        let dir = std::env::temp_dir().join(format!("vpnsplit-broke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::new(Store::scratch(dir.clone()), Watch::Needle("проба".to_owned()), None, None);
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (heard, started) = (order.clone(), Arc::new(std::sync::Barrier::new(2)));
+        let reporting = started.clone();
+        engine.set_on_broken(Box::new(move |why: &str| {
+            assert!(why.starts_with("первый:"), "{why}");
+            // Второй поток уже ломается — и ждёт, пока доклад не кончится.
+            reporting.wait();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            heard.lock().unwrap().push("служба".to_owned());
+        }));
+        let second = {
+            let (engine, order) = (engine.clone(), order.clone());
+            std::thread::spawn(move || {
+                started.wait();
+                engine.broke("второй", "проба", || order.lock().unwrap().push("ручки второго".to_owned()));
+            })
+        };
+        engine.broke("первый", "проба", || order.lock().unwrap().push("ручки первого".to_owned()));
+        second.join().unwrap();
+        assert!(engine.is_broken());
+        let order = order.lock().unwrap().clone();
+        assert_eq!(order.first().map(String::as_str), Some("служба"), "{order:?}");
+        assert_eq!(order.len(), 3, "служба узнаёт один раз: {order:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

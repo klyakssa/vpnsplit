@@ -6,6 +6,8 @@
 //! Ни таймеров, ни опросов: канал ждёт клиента в ConnectNamedPipe, сеть
 //! сообщает о себе обработчиком, процессы — событиями ETW. Просыпается
 //! служба только тогда, когда в системе что-то действительно произошло.
+//! Исключение одно — проверка сеанса движка фильтрации раз в полминуты
+//! (`GUARD_CHECK`): о его пропаже события нет.
 //!
 //! У слежения за процессами цена выше, чем у остального: ETW будит нас на
 //! каждый старт и каждое завершение процесса в системе, а не только своих.
@@ -14,11 +16,13 @@
 //! только для приложений из списка.
 
 use crate::procs::{self, Running, Table};
-use crate::store::Store;
-use std::collections::{HashMap, VecDeque};
+use crate::store::{Hush, Store};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use vpnsplit_core::{Event, Policy, Request, Response, Status, TunnelState};
 use vpnsplit_net::etw::{ProcessEvent, ProcessWatcher};
 use vpnsplit_net::pipe::{Connection, Instance, Server};
@@ -38,13 +42,37 @@ struct State {
 
 pub struct Shared {
     state: Mutex<State>,
-    /// Очереди подписчиков и чем прервать запись того, кто не читает.
-    subscribers: Mutex<Vec<(SyncSender<Event>, Remote)>>,
+    /// Подписки: чьи, их очереди и чем прервать запись того, кто не читает.
+    /// Запись убирает сама подписка, уходя (`Subscription`). Замок —
+    /// последний: под ним в журнал не пишется и других замков не берётся.
+    subscribers: Mutex<Subscribers<Remote>>,
     store: Store,
     /// Kill-switch. `None` — движок фильтрации открыть не удалось (в
     /// консоли без прав администратора это обычное дело), и тогда защиты
     /// от утечки для незахученных приложений нет.
+    ///
+    /// Под этим замком — только добавление и снятие фильтров. Знаки
+    /// приложений (`wfp::AppId::of` открывает файл) и проверка сетевых путей
+    /// (читает части пути на диске) делаются до него: медленный диск не
+    /// должен задерживать запреты остальным приложениям при падении
+    /// туннеля. Вложенно он берётся только перед `state`
+    /// (`refresh_killswitch`), обратного порядка нигде нет.
     guard: Mutex<Option<wfp::Guard>>,
+    /// Сколько приложений сейчас под запретом kill-switch — для GetStatus,
+    /// чтобы вопрос о состоянии не ждал замка `guard`. Пишется под ним.
+    killswitch_blocked: AtomicUsize,
+    /// Сеанс движка фильтрации пропал и ещё не открыт заново, и об этом
+    /// уже сказано в журнале (`revive_guard`).
+    guard_lost: AtomicBool,
+    /// Сомнение в сеансе движка фильтрации: проверка кончилась кодом, не
+    /// означающим потерю сеанса (`judge_guard`). Берётся только в
+    /// `revive_guard` и ни с каким другим замком вместе.
+    guard_doubt: Mutex<Option<GuardDoubt>>,
+    /// Программы на сетевых путях, о которых уже сказано в журнале: чей
+    /// пересмотр (`local_only`) → пути со сложенным регистром. Замок —
+    /// последний в любом порядке: под ним ничего не берётся и в журнал не
+    /// пишется.
+    network_noted: Mutex<HashMap<&'static str, HashSet<String>>>,
     /// Самопроверка разбора родителя в событиях ETW.
     parent_check: Mutex<ParentCheck>,
     /// Такая же самопроверка пути к образу из события: он находится в
@@ -60,10 +88,15 @@ pub struct Shared {
     /// из них, выброшенный из ячейки, продолжал перехватывать без присмотра.
     ///
     /// Порядок замков: `policy_serial` → `engine_serial` → всё остальное
-    /// (`state`, ячейка `engine`, `divert_error`). Держащий его ждёт
+    /// (`state`, ячейка `engine`, `restarts`, `carried`, `divert_error`, а
+    /// при поломке пути B и `guard` с `learned` — пересмотр kill-switch в
+    /// `retire_broken`). Держащий его ждёт
     /// остановки рабочих потоков движка и открытия ручек; ни рабочие потоки,
     /// ни поток ETW этот замок не берут, поэтому ждать их под ним можно.
-    /// Сам опыт (`path_b`) свои секунды под ним не спит.
+    /// Сломавшийся рабочий поток, докладывая о поломке, берёт `guard`,
+    /// `learned`, `state` и ячейку (`watch_breakdown`) — но не этот замок и
+    /// не `policy_serial`, а под теми четырьмя движок никто не
+    /// останавливает. Сам опыт (`path_b`) свои секунды под ним не спит.
     engine_serial: Mutex<()>,
     /// Запись о тех, кто был под присмотром до остановки службы, ещё не
     /// прочитана. Читает её (и удаляет файл) тот `refresh_engine`, который
@@ -109,6 +142,16 @@ pub struct Shared {
     /// Запреты пересматриваются по одному разу за раз: пересмотр — это
     /// «посмотрел и поправил», и два одновременных сошлись бы на разном.
     standing_serial: Mutex<()>,
+    /// Работа для потока пересмотра (`request_standing`). Замок — последний:
+    /// под ним ничего не берётся и в журнал не пишется.
+    standing_queue: Mutex<StandingQueue>,
+    /// О каких пределах выученных программ уже сказано в журнале
+    /// (`learned_full`): правило, а пустая строка — общий предел. Замок —
+    /// последний.
+    learned_full_noted: Mutex<HashSet<String>>,
+    /// Когда последний раз выбрасывались записи о мёртвых процессах
+    /// (`sweep_processes`). Замок — сам по себе.
+    processes_swept: Mutex<Option<Instant>>,
     /// Каталог Windows: программы из него под запреты на время простоя не
     /// берутся (см. `store::worth_remembering`).
     system_root: std::path::PathBuf,
@@ -132,6 +175,355 @@ pub struct Shared {
     /// показывает это человеку: «подробности в журнале» на чужой машине —
     /// не ответ.
     divert_error: Mutex<Option<String>>,
+    /// Перезапуски перехвата после поломки (`restart_engine`). Замок берётся
+    /// сам по себе или под `engine_serial`; под ним другие не берутся.
+    restarts: Mutex<Restarts>,
+    /// Сломавшийся движок, у которого следующий созданный перенимает
+    /// родословную и уведённые потоки (`Engine::inherit`). Забирает его тот
+    /// `refresh_engine`, который создаёт движок, — под `engine_serial`, как
+    /// и запись о родословной (`family_unread`). Замок — как у `restarts`.
+    carried: Mutex<Option<Arc<crate::redirect::Engine>>>,
+    /// Путь B сломался и ещё не поднят заново: от того, как сломавшийся
+    /// поток доложил о поломке (`watch_breakdown`, ещё до того, как его ручки
+    /// отпущены) или служба взялась за сломанный движок (`restart_engine`,
+    /// `refresh_engine`), до того, как новый встал в ячейку, правил пути B
+    /// не осталось или служба ушла. Пока он поднят, kill-switch закрывает
+    /// сеть целям правил пути B и программам, виденным под ними
+    /// (`killswitch_wanted`), и при живом туннеле: без перехвата их
+    /// соединения шли бы мимо VPN.
+    ///
+    /// Пишется только через `set_outage`, и всякая перемена кончается
+    /// пересмотром kill-switch (`refresh_engine` пересматривает и тогда,
+    /// когда за вызов отметка побывала поднятой и снова снята). Пишется под
+    /// `engine_serial`, кроме доклада о поломке: его поток ждёт остановка,
+    /// которую зовут под этим замком (см. `watch_breakdown` — почему это не
+    /// гонка). Потому за работающим движком отметка снимается только через
+    /// `outage_cleared_behind` (снять, затем перепроверить поломку), иначе
+    /// снятие затирало бы отметку доклада. Читается без замков.
+    divert_outage: AtomicBool,
+}
+
+/// Работа для потока пересмотра запретов (`Shared::request_standing`).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct Chores {
+    /// Записать программы «сами по себе».
+    alone: bool,
+    /// Записать виденные программы.
+    learned: bool,
+    /// Пересмотреть запреты на время простоя — и почему (для журнала). Из
+    /// нескольких причин остаётся последняя: пересмотр всё равно один.
+    review: Option<&'static str>,
+}
+
+impl Chores {
+    fn add(&mut self, other: Chores) {
+        self.alone |= other.alone;
+        self.learned |= other.learned;
+        if other.review.is_some() {
+            self.review = other.review;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Chores::default()
+    }
+}
+
+/// Очередь потока пересмотра: что накопилось и работает ли он сейчас.
+#[derive(Default)]
+struct StandingQueue {
+    pending: Chores,
+    running: bool,
+}
+
+/// Чем кончилась попытка запомнить программу под правилом (`Shared::learn`).
+enum Learnt {
+    /// Уже известна; `touched` — день «видели» обновлён впервые за сутки.
+    Known { touched: bool },
+    /// Запомнена только что.
+    New,
+    /// Места нет.
+    Full(crate::store::Full),
+}
+
+/// Почему приложениям из списка закрыта сеть (kill-switch).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Closure {
+    /// Туннеля нет.
+    TunnelDown,
+    /// Туннель есть, но путь B сломался и ещё не поднят (`divert_outage`).
+    Outage,
+}
+
+/// Перезапуски перехвата после поломки.
+#[derive(Default)]
+struct Restarts {
+    /// Сколько раз за время работы службы.
+    count: u64,
+    /// Сколько подряд, каждый раньше `RESTART_CALM` после прошлого.
+    streak: u32,
+    /// Когда был последний и почему.
+    last: Option<(std::time::Instant, String)>,
+    /// До какого момента движок заново не поднимается (`restart_pause`).
+    paused_until: Option<std::time::Instant>,
+    /// Номер последней поломки. Поток перезапуска, чья поломка уже не
+    /// последняя, уходит: новую ведёт свой поток.
+    epoch: u64,
+    /// Сколько раз подряд новый движок не поднялся (`refresh_engine`) — для
+    /// частоты строк журнала: после поломки подъём повторяется, пока не
+    /// выйдет, и строка на каждую попытку журналу не нужна.
+    failed_starts: u64,
+}
+
+/// Движок, проживший после перезапуска дольше этого, сломался «впервые»:
+/// счёт подряд (`Restarts::streak`) начинается заново.
+const RESTART_CALM: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Сколько после перезапуска окно показывает, что он был.
+const RESTART_SHOWN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Какой по счёту подряд этот перезапуск. `since_last` — сколько прошло с
+/// прошлого; `None` — прошлого не было.
+fn restart_streak(previous: u32, since_last: Option<std::time::Duration>) -> u32 {
+    match since_last {
+        Some(since) if since < RESTART_CALM => previous.saturating_add(1),
+        _ => 1,
+    }
+}
+
+/// Пауза перед подъёмом нового движка (и между попытками поднять его, если
+/// он не поднимается). Первый перезапуск — сразу: поломка бывает разовой
+/// (странный пакет, сбой драйвера), и каждая секунда без перехвата —
+/// секунда, когда приложениям из списка закрыта сеть. Если же новый движок
+/// ломается снова и снова (разбор падает на каждом пакете), подъём раз за
+/// разом давал бы всей машине сеть урывками, а журналу — строки без конца.
+/// Между попытками остальные пакеты машины ходят, как без перехвата, а
+/// приложениям пути B, которым велено блокироваться без VPN, сеть закрыта
+/// (`divert_outage`): мимо VPN они не уходят.
+fn restart_pause(streak: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(match streak {
+        0 | 1 => 0,
+        2 => 2,
+        3 => 10,
+        4 => 30,
+        _ => 60,
+    })
+}
+
+/// Кому закрывать сеть (kill-switch) и почему; `None` — никому.
+///
+/// Туннеля нет — целям правил «в VPN», которым велено блокироваться без
+/// него (`Shared::tunnel_down_apps`). Туннель есть, но путь B сломан и ещё
+/// не поднят (`outage`) — целям его правил с той же галочкой и программам,
+/// виденным под ними (`learned`): правило пути B ведёт и потомков, а у
+/// правила на значок-запускатель настоящая программа вообще другая. Без
+/// перехвата их соединения шли бы мимо VPN, а раньше, до перезапуска
+/// движка, умерший поток перехвата глотал их пакеты — закрыто было и так.
+/// Правила, которым без VPN разрешено напрямую, не закрываются: путь B
+/// стоит — для них это тоже «без VPN».
+fn closed_to(state: &State, outage: bool, learned: &crate::store::Learned) -> (Option<Closure>, Vec<PathBuf>) {
+    let (down, mut apps) = Shared::tunnel_down_apps(state);
+    if outage {
+        // Туннель есть — путь A (хуки) работает и закрывать ему нечего.
+        if !down {
+            apps.clear();
+        }
+        for rule in &state.policy.rules {
+            if rule.mechanism() != vpnsplit_core::Mechanism::Divert
+                || rule.routing != vpnsplit_core::Routing::Tunnel
+                || !rule.blocks_outside()
+            {
+                continue;
+            }
+            if let vpnsplit_core::AppTarget::Executable(path) = &rule.target {
+                apps.push(path.clone());
+            }
+            if let Some(images) = learned.get(&rule.target.key()) {
+                apps.extend(images.values().map(|image| image.path.clone()));
+            }
+        }
+        // Одна программа может прийти и как цель правила, и как виденная.
+        let mut seen = HashSet::new();
+        apps.retain(|app| seen.insert(app.to_string_lossy().to_lowercase()));
+    }
+    let closure = if down {
+        Some(Closure::TunnelDown)
+    } else if outage {
+        Some(Closure::Outage)
+    } else {
+        None
+    };
+    (closure, apps)
+}
+
+/// Пересматривать ли kill-switch после `refresh_engine`: простой пути B был
+/// до вызова (`before`), есть после (`after`) или менялся за сам вызов
+/// (`moved`) — сломанный движок заменён здесь же, запреты простоя
+/// поставлены, а новый движок уже встал. По одним «до» и «после» последний
+/// случай не виден, и запреты оставались бы при живом туннеле и работающем
+/// перехвате.
+fn outage_review_needed(before: bool, moved: bool, after: bool) -> bool {
+    before || moved || after
+}
+
+/// Снимает простой пути B (`set` — `Shared::set_outage`) за работающим
+/// движком: `place` кладёт его в ячейку (или ничего, если он уже там),
+/// `broken` — `Engine::is_broken`. Возвращает, менялась ли отметка.
+///
+/// Доклад о поломке (`watch_breakdown`) пишет отметку без `engine_serial`:
+/// сначала поток ставит флаг поломки, потом колбэк, найдя движок в ячейке,
+/// поднимает отметку и запреты и лишь затем отпускает ручки. Поэтому
+/// снимать — до перепроверки поломки, а не после: флаг, поднятый до
+/// перепроверки, виден здесь, и отметка возвращается; поднятый после —
+/// колбэк поставит отметку уже за нашим снятием. Иначе снятие затёрло бы
+/// отметку, поставленную докладом, и `refresh_engine` снял бы запреты при
+/// отпущенных ручках.
+fn outage_cleared_behind(
+    mut set: impl FnMut(bool) -> bool,
+    place: impl FnOnce(),
+    broken: impl Fn() -> bool,
+) -> bool {
+    let mut moved = set(false);
+    place();
+    if broken() {
+        moved |= set(true);
+    }
+    moved
+}
+
+/// Как часто проверять, что сеанс движка фильтрации жив (`watch_guard`).
+/// Это единственный опрос службы по часам, и он того стоит: падение или
+/// перезапуск службы BFE молча уносят все динамические фильтры сеанса, а
+/// события об этом нет. Без разрешений «служба жива» приложения из списка
+/// остались бы под постоянными запретами без сети при живой службе, а без
+/// запретов kill-switch — без защиты при упавшем туннеле. Проверка — один
+/// вызов к движку (`wfp::Guard::health`).
+const GUARD_CHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Сколько проверок подряд с непонятным отказом (`wfp::Health::Unsure`)
+/// нужно, чтобы счесть сеанс потерянным. Закрыть живой сеанс — снять все
+/// запреты kill-switch и разрешения «служба жива» до пересмотров, поэтому
+/// одного отказа (BFE занята, таймаут RPC) мало.
+const GUARD_DOUBTS: u32 = 2;
+
+/// Сомнение в сеансе движка фильтрации (`judge_guard`).
+#[derive(Debug, Default)]
+struct GuardDoubt {
+    /// Код последнего непонятного отказа.
+    code: u32,
+    /// Сколько проверок подряд кончились этим кодом.
+    streak: u32,
+    /// Сеанс уже заменён из-за этого кода, а новый отвечает так же: код,
+    /// значит, о потере сеанса не говорит, и менять его снова незачем.
+    replaced: bool,
+    /// О коде уже сказано в журнале.
+    told: bool,
+}
+
+/// Что делать с сеансом по ответу движка. Второе — строка для журнала
+/// (о каждом коде — один раз).
+fn judge_guard(doubt: &mut Option<GuardDoubt>, health: wfp::Health) -> (bool, Option<String>) {
+    let code = match health {
+        wfp::Health::Alive => {
+            *doubt = None;
+            return (false, None);
+        }
+        wfp::Health::Gone(_) => {
+            *doubt = None;
+            return (true, None);
+        }
+        wfp::Health::Unsure(code) => code,
+    };
+    let doubt = match doubt {
+        Some(doubt) if doubt.code == code => doubt,
+        _ => doubt.insert(GuardDoubt { code, ..GuardDoubt::default() }),
+    };
+    doubt.streak += 1;
+    let replace = !doubt.replaced && doubt.streak >= GUARD_DOUBTS;
+    if replace {
+        doubt.streak = 0;
+        return (true, None);
+    }
+    if doubt.told {
+        return (false, None);
+    }
+    doubt.told = true;
+    let what = wfp::describe(code);
+    let text = if doubt.replaced {
+        format!(
+            "kill-switch: новый сеанс движка фильтрации отвечает на проверку так же ({what}) — \
+             значит, это не потеря сеанса; больше его из-за этого не меняю"
+        )
+    } else {
+        format!(
+            "kill-switch: сеанс движка фильтрации не ответил на проверку ({what}); \
+             сочту его потерянным, если так будет {GUARD_DOUBTS} раза подряд"
+        )
+    };
+    (false, Some(text))
+}
+
+/// Сеанс заменён: если из-за непонятного отказа, то тот же отказ от нового
+/// сеанса уже не повод его менять (`GuardDoubt::replaced`), и сказать об
+/// этом в журнале стоит заново.
+fn guard_replaced(doubt: &mut Option<GuardDoubt>) {
+    if let Some(doubt) = doubt {
+        doubt.replaced = true;
+        doubt.told = false;
+        doubt.streak = 0;
+    }
+}
+
+/// Следит за сеансом движка фильтрации: пропал — открыть заново и
+/// поставить фильтры снова (`revive_guard`). Не открылся при старте (BFE
+/// ещё не поднялась) — так же пробует снова. Служба держится слабой
+/// ссылкой, как у `keep_family`.
+fn watch_guard(service: std::sync::Weak<Shared>) {
+    loop {
+        std::thread::sleep(GUARD_CHECK);
+        let Some(shared) = service.upgrade() else { return };
+        if shared.leaving.load(Ordering::Acquire) {
+            return;
+        }
+        Shared::revive_guard(&shared);
+    }
+}
+
+/// Как часто, самое большее, выбрасывать записи о процессах, чьё событие о
+/// завершении потерялось (`Shared::sweep_processes`).
+const PROCESS_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Жив ли записанный процесс (`procs::lives_by`) — по ядру и по снимку
+/// процессов `listed` (номера из `proc::list`).
+///
+/// Именно `running_since`, а не «открывается ли процесс»: завершившийся
+/// процесс открывается, пока его ручку кто-то держит, а родитель (лончер,
+/// проводник, IDE) обычно держит ручку ребёнка и после его конца. Такой
+/// «зомби» с тем же временем создания и есть самый частый призрак, ради
+/// которого чистка (`sweep_processes`) заведена. Нет прав открыть процесс —
+/// тоже `None`, и тогда решает снимок: зомби в нём нет, а живой, но
+/// закрытый от нас процесс есть. Иначе такой процесс раз за разом
+/// «умирал» бы в окне (`ProcessGone`) и возвращался обходом.
+fn process_lives(pid: u32, created: Option<u64>, listed: &HashSet<u32>) -> bool {
+    procs::lives_by(created, vpnsplit_net::proc::running_since(pid), listed.contains(&pid))
+}
+
+/// Номера процессов системы — снимок для `process_lives`. `None` — снимка
+/// нет (система не дала): тогда о живости процесса, который нам не открыть,
+/// судить не по чему, и чистка ждёт следующего раза.
+fn listed_processes() -> Option<HashSet<u32>> {
+    let listed: HashSet<u32> = vpnsplit_net::proc::list().into_iter().map(|(pid, _)| pid).collect();
+    (!listed.is_empty()).then_some(listed)
+}
+
+/// Что сказать окну о недавнем перезапуске.
+fn restarted_text(count: u64, ago: std::time::Duration, why: &str) -> String {
+    let minutes = ago.as_secs() / 60;
+    let when = if minutes == 0 { "меньше минуты назад".to_owned() } else { format!("{minutes} мин назад") };
+    format!(
+        "перехват сломался и был перезапущен {when} (за время работы службы — раз: {count}); \
+         причина: {why}"
+    )
 }
 
 /// Как часто пишущий родословную просыпается без повода — проверить, не
@@ -320,16 +712,43 @@ impl Drop for Daemon {
 /// Паника в рабочем потоке службы не видна нигде: консоли нет, поток просто
 /// исчезает, а клиент продолжает ждать ответа. Один такой случай в Этапе 11b
 /// обошёлся часом поисков, поэтому паники теперь попадают в журнал.
-fn log_panics(shared: Arc<Shared>) {
+///
+/// Обработчик держит службу слабой ссылкой: обработчик паник живёт до конца
+/// процесса, и сильная ссылка не дала бы службе уйти — в консоли
+/// (`vpnsplit-svc run`) её `Drop` с остановкой движка и записью родословной
+/// не срабатывал бы никогда. Службы уже нет — паника идёт прежнему
+/// обработчику.
+fn log_panics(shared: &Arc<Shared>) {
     let previous = std::panic::take_hook();
+    let service = Arc::downgrade(shared);
     std::panic::set_hook(Box::new(move |info| {
-        let place = info
-            .location()
-            .map(|l| format!("{}:{}", l.file(), l.line()))
-            .unwrap_or_else(|| "место неизвестно".to_owned());
-        shared.store.log(&format!("ПАНИКА в {place}: {info}"));
+        // Паника при разборе пакета пути B поймана, а о повторной на
+        // каждом пакете журналу хватит изредка (см. `redirect::panic_muted`).
+        if crate::redirect::panic_muted() {
+            return;
+        }
+        if let Some(shared) = service.upgrade() {
+            let place = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_else(|| "место неизвестно".to_owned());
+            shared.store.log(&format!("ПАНИКА в {place}: {info}"));
+        }
         previous(info);
     }));
+}
+
+/// О каких сетевых путях из `network` ещё не сказано в журнале (`seen` —
+/// о каких уже). Ушедшие из списка забываются: вернётся такой путь — будет
+/// назван снова; так же `seen` не растёт больше нынешнего списка.
+fn not_yet_noted(seen: &mut HashSet<String>, network: &[PathBuf]) -> Vec<String> {
+    let keys: HashSet<String> = network.iter().map(|app| app.to_string_lossy().to_lowercase()).collect();
+    seen.retain(|key| keys.contains(key));
+    network
+        .iter()
+        .filter(|app| seen.insert(app.to_string_lossy().to_lowercase()))
+        .map(|app| app.display().to_string())
+        .collect()
 }
 
 /// Строка журнала о забытых выученных программах — одна на всю чистку, а
@@ -395,25 +814,63 @@ pub fn start(store: Store) -> Result<Daemon, String> {
     // замком движка фильтрации. Без этой чистки список рос без предела:
     // пересобранные и обновлённые программы с хешем или версией в пути
     // оставляли старые пути навсегда.
+    let system_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let temp_roots = crate::store::temp_roots(&system_root);
     let learned = {
         let mut learned = store.load_learned();
         let stale = crate::store::forget_stale(&mut learned, crate::store::today());
-        let missing = crate::store::prune_missing(&mut learned, |path| path.exists());
-        if stale + missing > 0 {
+        // Выученные прежними сборками однодневки — временные каталоги,
+        // сценарии и тестовые сборки cargo: сейчас такие не запоминаются
+        // (`store::worth_remembering`), а запрет на них бесполезен — путь в
+        // следующий раз другой. Иначе они занимали бы место под пределом
+        // (`store::room_for`) до срока давности. Проверка — по строке;
+        // сетевые пути забываются ниже, своей строкой.
+        let unworthy = crate::store::prune_missing(&mut learned, |path| {
+            vpnsplit_net::netpath::is_network(path)
+                || crate::store::worth_remembering(path, &system_root, &temp_roots)
+        });
+        // Запущенные с сетевого пути — выучены прежней сборкой: запрета им
+        // всё равно не поставить (служба такие файлы не открывает), а
+        // проверка «есть ли файл» была бы обращением к чужому серверу.
+        let network = crate::store::prune_missing(&mut learned, |path| !vpnsplit_net::netpath::is_network(path));
+        // Путь с буквой, который через ссылку ведёт на сервер, не
+        // проверяется и не забывается: о нём скажет пересмотр запретов.
+        // Проверка не проходит ссылок и при открытии (`netpath::gone`).
+        let missing = crate::store::prune_missing(&mut learned, |path| !vpnsplit_net::netpath::gone(path));
+        if stale + missing + network + unworthy > 0 {
             if let Err(e) = store.save_learned(&learned) {
                 store.log(&format!("не удалось записать виденные программы: {e}"));
             }
+        }
+        if stale + missing > 0 {
             store.log(&forgotten_learned(missing, stale));
+        }
+        if network > 0 {
+            store.log(&format!(
+                "программ под правилами забыто: {network} — они запущены с сетевого пути; служба от \
+                 имени системы к другим компьютерам не обращается, и запрета на время простоя у них нет"
+            ));
+        }
+        if unworthy > 0 {
+            store.log(&format!(
+                "программ под правилами забыто: {unworthy} — из временных каталогов, каталога Windows \
+                 и сборки cargo; такие больше не запоминаются"
+            ));
         }
         learned
     };
     // Программ, которых на диске больше нет, в списке «сами по себе»
     // держать незачем: удалённая программа никому не мешает, а строка о
-    // ней в `status` только путает. Другой чистки у этого списка нет.
+    // ней в `status` только путает. Дальше то же делает каждый пересмотр
+    // запретов (`prune_alone`).
     let alone = {
         let mut alone = store.load_alone();
         let before = alone.len();
-        alone.retain(|_, path| path.exists());
+        // Сетевые пути не проверяются (см. `vpnsplit_net::netpath`) и
+        // остаются: запись о них ничего не открывает.
+        alone.retain(|_, path| !vpnsplit_net::netpath::gone(path));
         if alone.len() != before {
             if let Err(e) = store.save_alone(&alone) {
                 store.log(&format!("не удалось записать программы «сами по себе»: {e}"));
@@ -426,17 +883,21 @@ pub fn start(store: Store) -> Result<Daemon, String> {
         alone
     };
     let vpn = crate::vpn::Vpns::open(store.clone());
-    let system_root = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
     let shared = Arc::new(Shared {
         vpn,
         vpn_seen: Mutex::new(Vec::new()),
         divert_error: Mutex::new(None),
+        restarts: Mutex::new(Restarts::default()),
+        carried: Mutex::new(None),
+        divert_outage: AtomicBool::new(false),
         state: Mutex::new(State { policy, tunnel, processes: Table::default() }),
-        subscribers: Mutex::new(Vec::new()),
+        subscribers: Mutex::new(Subscribers::new()),
         store,
         guard: Mutex::new(guard),
+        killswitch_blocked: AtomicUsize::new(0),
+        guard_lost: AtomicBool::new(false),
+        guard_doubt: Mutex::new(None),
+        network_noted: Mutex::new(HashMap::new()),
         parent_check: Mutex::new(ParentCheck::default()),
         image_check: Mutex::new(ParentCheck::default()),
         engine: Mutex::new(None),
@@ -452,13 +913,17 @@ pub fn start(store: Store) -> Result<Daemon, String> {
         alone: Mutex::new(alone),
         standing: Mutex::new(Vec::new()),
         standing_serial: Mutex::new(()),
-        temp_roots: crate::store::temp_roots(&system_root),
+        standing_queue: Mutex::new(StandingQueue::default()),
+        learned_full_noted: Mutex::new(HashSet::new()),
+        processes_swept: Mutex::new(None),
+
+        temp_roots,
         system_root,
         family_serial: Mutex::new(()),
         leaving: std::sync::atomic::AtomicBool::new(false),
     });
 
-    log_panics(shared.clone());
+    log_panics(&shared);
 
     // Первым делом — разрешения «служба жива». Пока службы не было,
     // приложениям из списка сеть была закрыта постоянными запретами, и
@@ -485,7 +950,27 @@ pub fn start(store: Store) -> Result<Daemon, String> {
         ProcessWatcher::start(move |event| Shared::on_process(&sink, event))
     };
     let processes = match started {
-        Ok(watcher) => Some(watcher),
+        Ok(watcher) => {
+            // Сеанс остановили снаружи: события о процессах шли мимо, и
+            // заведённый заново сеанс их не вернёт. Кого из списка запустили
+            // в промежутке, восполняет пересмотр по снимку — в своём потоке:
+            // обработчик зовётся из потока разбора событий.
+            let weak = Arc::downgrade(&shared);
+            watcher.on_trouble(move |what, working| {
+                let Some(shared) = weak.upgrade() else { return };
+                shared.store.log(&format!("процессы: {what}"));
+                if !working {
+                    return;
+                }
+                let spawned = std::thread::Builder::new()
+                    .name("rescan".into())
+                    .spawn(move || shared.rescan("слежение за процессами заведено заново"));
+                if let Err(e) = spawned {
+                    eprintln!("не удалось завести пересмотр процессов: {e}");
+                }
+            });
+            Some(watcher)
+        }
         Err(e) => {
             // Не повод падать: всё остальное работает и без этого.
             shared.store.log(&format!("процессы: слежение не поднялось — {e}"));
@@ -512,6 +997,17 @@ pub fn start(store: Store) -> Result<Daemon, String> {
     // работают и сами по себе: пока службы не было, заметить это было
     // некому. Сейчас, когда родословная восстановлена, это видно.
     Shared::review_learned(&shared);
+    // Сеанс движка фильтрации может пропасть вместе со службой BFE — или не
+    // открыться при старте, если она ещё не поднялась.
+    {
+        let weak = Arc::downgrade(&shared);
+        if let Err(e) = std::thread::Builder::new().name("wfp".into()).spawn(move || watch_guard(weak)) {
+            shared.store.log(&format!(
+                "kill-switch: поток присмотра за движком фильтрации не завёлся ({e}); пропавший \
+                 сеанс вернётся только с перезапуском службы"
+            ));
+        }
+    }
     // Родословная пишется на диск при каждой перемене: после падения
     // службы взять её больше неоткуда.
     {
@@ -592,6 +1088,19 @@ impl Shared {
         engine.set_lanes(self.vpn.specs(&policy));
     }
 
+    /// Строка пересмотра с причиной `why`. Пересмотр, вызванный правкой
+    /// списка (`LIST_CHANGED`), — по запросу клиента, а правит список любой
+    /// вошедший, и сколько угодно раз: такие строки идут в журнал с
+    /// ограничением частоты по роду `topic`. Пересмотры от старта, событий
+    /// туннеля и поломок пишутся всегда.
+    fn say(&self, why: &str, topic: &'static str, line: impl FnOnce() -> String) {
+        if why == LIST_CHANGED {
+            self.store.log_limited(topic, line);
+        } else {
+            self.store.log(&line());
+        }
+    }
+
     /// Рассылает состояние своих подключений, если оно изменилось.
     fn announce_vpns(&self) {
         let states = self.vpn.states();
@@ -612,69 +1121,190 @@ impl Shared {
     /// запущенное мимо лончера, хуков не имеет вовсе и без фильтра
     /// спокойно пойдёт через домашний интернет.
     ///
-    /// Замок фильтров берётся **первым**, и состояние читается уже под ним
-    /// (порядок `guard` → `state`; обратного нигде нет). Иначе вызов,
-    /// прочитавший «туннеля нет» и вытесненный, мог взять замок после того,
-    /// кто уже увидел туннель поднятым и снял запреты, — и поставить их при
-    /// живом туннеле.
+    /// Закрывается сеть и тогда, когда туннель есть, но путь B сломался и
+    /// ещё не поднят заново (`divert_outage`): тогда — его целям и
+    /// программам, виденным под ними (`Closure::Outage`).
+    ///
+    /// Решение принимается под замком фильтров, и состояние читается уже
+    /// под ним (порядок `guard` → `state`, `guard` → `learned`; обратного
+    /// нигде нет). Иначе
+    /// вызов, прочитавший «туннеля нет» и вытесненный, мог взять замок после
+    /// того, кто уже увидел туннель поднятым и снял запреты, — и поставить
+    /// их при живом туннеле.
+    ///
+    /// Но знаки приложений (открытие файлов) и отсев сетевых путей —
+    /// раньше, без замка (шаг 1): пока они идут, запреты остальным и
+    /// GetStatus ждать не должны. Под замком (шаг 2) состояние перечитывается
+    /// заново, и запрет получает только тот, чей знак готов. Кого на шаге 1
+    /// не было — список или туннель сменились между шагами, — тот здесь
+    /// пропускается: каждая такая перемена сама зовёт пересмотр уже после
+    /// себя, и его шаг 1 этого приложения не пропустит.
     ///
     /// Запреты приводятся к нужным разностью: сначала ставятся недостающие,
     /// потом снимаются лишние, а стоящие не трогаются. Снять всё и поставить
     /// заново значило бы на время пересоздания оставить приложения из
     /// списка при упавшем туннеле без запрета.
     fn refresh_killswitch(&self) {
-        let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(guard) = guard.as_mut() else {
-            return;
-        };
-        let (down, apps) = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let apps: Vec<std::path::PathBuf> = state
-                .policy
-                .rules
-                .iter()
-                // Как и у запретов на время простоя: правило «напрямую»
-                // просили пускать мимо туннеля, и без туннеля оно сеть не
-                // теряет.
-                .filter(|rule| rule.routing == vpnsplit_core::Routing::Tunnel)
-                // Так же и приложение, которому человек разрешил без VPN
-                // ходить напрямую («блокировать, если не через VPN» снято):
-                // запрет оборвал бы ровно то, что разрешено.
-                .filter(|rule| rule.blocks_outside())
-                .filter_map(|rule| match &rule.target {
-                    vpnsplit_core::AppTarget::Executable(path) => Some(path.clone()),
-                    vpnsplit_core::AppTarget::Package(_) => None,
-                })
-                .collect();
-            (matches!(state.tunnel, TunnelState::Down), apps)
-        };
+        self.refresh_killswitch_for("");
+    }
 
-        if !down {
-            let had = guard.blocked();
-            guard.clear();
-            if had > 0 {
-                // Это и возвращение туннеля, и конец проверки — оба случая
-                // приходят сюда, и называть причину мы не вправе.
-                self.store.log("kill-switch: запреты сняты, туннель поднят");
+    /// `refresh_killswitch` с причиной: строки пересмотра, вызванного
+    /// правкой списка, идут в журнал с ограничением частоты (см. `say`).
+    fn refresh_killswitch_for(&self, why: &str) {
+        // Шаг 1: без замка `guard`.
+        let (seen, apps) = self.killswitch_wanted();
+        let mut prepared: HashMap<PathBuf, Result<wfp::AppId, String>> = HashMap::new();
+        if seen.is_some() {
+            let apps = self.local_only(apps, "kill-switch");
+            let unblocked: Vec<PathBuf> = {
+                let guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(guard) = guard.as_ref() else { return };
+                apps.into_iter().filter(|app| !guard.is_blocked(app)).collect()
+            };
+            for app in unblocked {
+                let app_id = wfp::AppId::of(&app);
+                prepared.insert(app, app_id);
             }
-            return;
         }
-        let mut failed = 0;
-        for app in &apps {
-            if let Err(e) = guard.block(app) {
-                failed += 1;
-                self.store.log(&format!("kill-switch: {} — {e}", app.display()));
+
+        // Шаг 2: под замком — только фильтры. Журнал — после замка.
+        let mut lines = Vec::new();
+        {
+            let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(guard) = guard.as_mut() else {
+                return;
+            };
+            let (closed, apps) = self.killswitch_wanted();
+            if closed.is_none() {
+                let had = guard.blocked();
+                guard.clear();
+                self.killswitch_blocked.store(guard.blocked(), Ordering::Release);
+                if had > 0 {
+                    // Это и возвращение туннеля, и подъём пути B после
+                    // поломки, и конец проверки — все приходят сюда, и
+                    // называть одну причину мы не вправе.
+                    lines.push("kill-switch: запреты сняты — туннель есть, перехват работает".to_owned());
+                }
+            } else {
+                let had = guard.blocked();
+                let mut placed = 0;
+                for app in &apps {
+                    if guard.is_blocked(app) {
+                        placed += 1;
+                        continue;
+                    }
+                    // Нет среди готовых — сетевой путь (о нём сказано на
+                    // шаге 1) или появился между шагами (см. выше).
+                    let outcome = match prepared.get(app) {
+                        Some(Ok(app_id)) => guard.block_as(app, app_id),
+                        Some(Err(e)) => Err(e.clone()),
+                        None => continue,
+                    };
+                    match outcome {
+                        Ok(()) => placed += 1,
+                        Err(e) => lines.push(format!("kill-switch: {} — {e}", app.display())),
+                    }
+                }
+                // Лишние — после: убранные из списка и проверочный запрет.
+                guard.unblock_except(&apps);
+                self.killswitch_blocked.store(guard.blocked(), Ordering::Release);
+                // Шаг 1 видел сеть открытой и ничего не готовил: «под
+                // запретом 0 из N» читалось бы как сбой, а это лишь туннель,
+                // упавший между шагами (или поломка пути B). Запреты поставит
+                // пересмотр, который зовёт после себя каждая такая перемена.
+                //
+                // Простой пути B пересматривается при каждой попытке поднять
+                // движок (`keep_restarting`, до раза в минуту, пока не
+                // поднимется), поэтому о нём — только когда запреты
+                // изменились.
+                let outage = closed == Some(Closure::Outage);
+                if !apps.is_empty() && seen.is_some() && (!outage || guard.blocked() != had) {
+                    let reason = if outage { "перехват пути B сломан и ещё не поднят заново" } else { "туннеля нет" };
+                    lines.push(format!(
+                        "kill-switch: {reason}, приложений под запретом {placed} из {}",
+                        apps.len()
+                    ));
+                }
             }
         }
-        // Лишние — после: убранные из списка и проверочный запрет.
-        guard.unblock_except(&apps);
-        if !apps.is_empty() {
+        for line in lines {
+            self.say(why, "kill-switch", || line);
+        }
+    }
+
+    /// Закрывать ли сеть и кому — по нынешнему состоянию (см. `closed_to`).
+    /// Выученные программы снимаются до замка состояния и только при
+    /// поломке пути B: в остальное время они здесь не нужны.
+    fn killswitch_wanted(&self) -> (Option<Closure>, Vec<PathBuf>) {
+        let outage = self.divert_outage.load(Ordering::Acquire);
+        let learned = if outage {
+            self.learned.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            crate::store::Learned::default()
+        };
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        closed_to(&state, outage, &learned)
+    }
+
+    /// Упал ли туннель и кому тогда закрывать сеть: цели правил «в VPN».
+    fn tunnel_down_apps(state: &State) -> (bool, Vec<PathBuf>) {
+        let apps = state
+            .policy
+            .rules
+            .iter()
+            // Как и у запретов на время простоя: правило «напрямую»
+            // просили пускать мимо туннеля, и без туннеля оно сеть не
+            // теряет.
+            .filter(|rule| rule.routing == vpnsplit_core::Routing::Tunnel)
+            // Так же и приложение, которому человек разрешил без VPN
+            // ходить напрямую («блокировать, если не через VPN» снято):
+            // запрет оборвал бы ровно то, что разрешено.
+            .filter(|rule| rule.blocks_outside())
+            .filter_map(|rule| match &rule.target {
+                vpnsplit_core::AppTarget::Executable(path) => Some(path.clone()),
+                vpnsplit_core::AppTarget::Package(_) => None,
+            })
+            .collect();
+        (matches!(state.tunnel, TunnelState::Down), apps)
+    }
+
+    /// Убирает из списка программы на сетевых путях: служба их не
+    /// открывает (см. `vpnsplit_net::netpath`), а без этого фильтров WFP на
+    /// них не поставить. О каждой — одна строка журнала, пока она в списке,
+    /// а не по строке на каждый пересмотр; убранная и возвращённая снова
+    /// будет названа. `whose` — чей пересмотр: у kill-switch и запретов на
+    /// время простоя списки разные, и помнят они каждый своё.
+    ///
+    /// Путь, **написанный** как сетевая папка (`\\сервер\общая\…` — так
+    /// бывает только у правил администратора), остаётся: знак приложения
+    /// для него строится по строке, без обращения к серверу
+    /// (`netpath::unc_kernel_name`). Сетевая буква диска, WebDAV и ссылка на
+    /// сервер по дороге так не переводятся и убираются.
+    ///
+    /// Проверка читает сведения о частях пути на диске — звать без замка
+    /// `guard`.
+    fn local_only(&self, apps: Vec<PathBuf>, whose: &'static str) -> Vec<PathBuf> {
+        let (network, local): (Vec<PathBuf>, Vec<PathBuf>) = apps.into_iter().partition(|app| {
+            vpnsplit_net::netpath::unc_kernel_name(app).is_none() && vpnsplit_net::netpath::reaches_network(app)
+        });
+        let fresh = {
+            let mut noted = self.network_noted.lock().unwrap_or_else(|e| e.into_inner());
+            not_yet_noted(noted.entry(whose).or_default(), &network)
+        };
+        if !fresh.is_empty() {
+            const NAMED: usize = 3;
+            let mut names: Vec<String> = fresh.iter().take(NAMED).cloned().collect();
+            if fresh.len() > NAMED {
+                names.push(format!("и ещё {}", fresh.len() - NAMED));
+            }
             self.store.log(&format!(
-                "kill-switch: туннеля нет, приложений под запретом {} из {}",
-                apps.len() - failed,
-                apps.len()
+                "{whose}: пропущено {} — сетевые пути ({}). Служба работает от имени системы и к \
+                 другим компьютерам не обращается, поэтому фильтров у этих программ нет",
+                fresh.len(),
+                names.join(", ")
             ));
         }
+        local
     }
 
     /// Кому закрывать сеть на время простоя службы: цели правил «в VPN» и
@@ -725,8 +1355,13 @@ impl Shared {
         // Файлы проверяются без замка `learned`: его на каждый запуск
         // процесса в системе спрашивает поток ETW. Несколько сотен
         // `exists` — миллисекунды, но держать его столько незачем.
+        // Сетевой путь не проверяется: «есть ли файл» было бы обращением к
+        // чужому серверу от имени системы. Такая программа остаётся в
+        // памяти, а из запретов её уберёт `local_only`. И проверка не
+        // проходит ссылок при открытии (`netpath::gone`): каталог, ставший
+        // ссылкой после прохода по пути, не уведёт её на сервер.
         let missing: std::collections::HashSet<std::path::PathBuf> =
-            known.into_iter().filter(|path| !path.exists()).collect();
+            known.into_iter().filter(|path| vpnsplit_net::netpath::gone(path)).collect();
         let today = crate::store::today();
         let (touched, stale, gone) = {
             let mut learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
@@ -760,6 +1395,7 @@ impl Shared {
         if unruled || stale + gone > 0 || daily {
             self.persist_learned();
         }
+        self.prune_alone();
         // Одна программа может прийти и как цель правила, и как виденная.
         let mut seen = std::collections::HashSet::new();
         apps.retain(|app| seen.insert(app.to_string_lossy().to_lowercase()));
@@ -787,6 +1423,39 @@ impl Shared {
                 self.store.log(&format!("не удалось записать виденные программы: {e}"));
             }
         }
+    }
+
+    /// Забыть программы «сами по себе», которых больше нет на диске. Раньше
+    /// это делал только старт службы, и у службы, работающей неделями,
+    /// список копил удалённые и пересобранные программы. Файлы проверяются
+    /// без замка `alone` (его на каждый запуск процесса спрашивает поток
+    /// ETW), а сетевые пути не проверяются вовсе (`netpath::gone`): «есть ли
+    /// файл» было бы обращением к чужому серверу от имени системы.
+    fn prune_alone(&self) {
+        let known: Vec<(String, PathBuf)> = self
+            .alone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(key, path)| (key.clone(), path.clone()))
+            .collect();
+        let missing: Vec<String> = known
+            .into_iter()
+            .filter(|(_, path)| vpnsplit_net::netpath::gone(path))
+            .map(|(key, _)| key)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let forgotten = {
+            let mut alone = self.alone.lock().unwrap_or_else(|e| e.into_inner());
+            missing.iter().filter(|key| alone.remove(*key).is_some()).count()
+        };
+        if forgotten == 0 {
+            return;
+        }
+        self.store.log(&format!("программ «сами по себе» забыто: {forgotten} — их больше нет на диске"));
+        self.persist_alone();
     }
 
     /// То же для программ «сами по себе». Звать без замка `alone`.
@@ -817,27 +1486,62 @@ impl Shared {
             return;
         }
         let apps = shared.standing_apps();
-        let mut permitted = Vec::new();
+        // Движка нет — мы без прав администратора (консольный режим). Ни
+        // разрешений, ни запретов поставить нельзя, и молчать об этом каждый
+        // раз незачем: о движке уже сказано при старте.
+        if shared.guard.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return;
+        }
+        // Сетевые пути служба не открывает — ни здесь, ни в `Standing::sync`.
+        let apps = shared.local_only(apps, "запреты на время простоя");
+        // Знаки приложений, у которых разрешения ещё нет, — до замка `guard`
+        // (см. `refresh_killswitch`). Разрешения меняет только этот
+        // пересмотр, а он идёт по одному (`standing_serial`): кто был с
+        // разрешением при подсчёте, с ним и останется.
+        let fresh: Vec<PathBuf> = {
+            let guard = shared.guard.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(guard) = guard.as_ref() else { return };
+            apps.iter().filter(|app| !guard.is_alive(app)).cloned().collect()
+        };
         // Пропущенные потому, что файла нет. Выученные без файла уже забыты
         // (`standing_apps`); остаются цели правил, которых пользователь не
         // убирал, — о них одна строка на пересмотр, а не по строке на каждую.
-        let mut missing: Vec<&std::path::PathBuf> = Vec::new();
-        {
-            let mut guard = shared.guard.lock().unwrap_or_else(|e| e.into_inner());
-            // Движка нет — мы без прав администратора (консольный режим).
-            // Ни разрешений, ни запретов поставить нельзя, и молчать об
-            // этом каждый раз незачем: о движке уже сказано при старте.
-            let Some(guard) = guard.as_mut() else { return };
-            for app in &apps {
-                match guard.permit_alive(app) {
-                    Ok(_) => permitted.push(app.clone()),
-                    Err(_) if !app.exists() => missing.push(app),
-                    Err(e) => shared.store.log(&format!(
-                        "запреты на время простоя: {} пропущен — {e}",
-                        app.display()
-                    )),
+        let mut missing: Vec<PathBuf> = Vec::new();
+        let mut prepared: HashMap<PathBuf, Result<wfp::AppId, String>> = HashMap::new();
+        for app in fresh {
+            match wfp::AppId::of(&app) {
+                // Не `exists`: тот проходит ссылки, а путь могли подменить
+                // между `local_only` и `AppId::of`.
+                Err(_) if vpnsplit_net::netpath::gone(&app) => missing.push(app),
+                app_id => {
+                    prepared.insert(app, app_id);
                 }
             }
+        }
+        let mut permitted = Vec::new();
+        let mut skipped = Vec::new();
+        {
+            let mut guard = shared.guard.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(guard) = guard.as_mut() else { return };
+            for app in &apps {
+                if guard.is_alive(app) {
+                    permitted.push(app.clone());
+                    continue;
+                }
+                let outcome = match prepared.get(app) {
+                    Some(Ok(app_id)) => guard.permit_alive_as(app, app_id).map(|_| ()),
+                    Some(Err(e)) => Err(e.clone()),
+                    // Файла нет — сказано ниже одной строкой.
+                    None => continue,
+                };
+                match outcome {
+                    Ok(()) => permitted.push(app.clone()),
+                    Err(e) => skipped.push(format!("запреты на время простоя: {} пропущен — {e}", app.display())),
+                }
+            }
+        }
+        for line in skipped {
+            shared.say(why, "запреты на время простоя: сбои", || line);
         }
         if !missing.is_empty() {
             const NAMED: usize = 3;
@@ -845,11 +1549,13 @@ impl Shared {
             if missing.len() > NAMED {
                 names.push(format!("и ещё {}", missing.len() - NAMED));
             }
-            shared.store.log(&format!(
-                "запреты на время простоя ({why}): пропущено {} — их файлов нет на диске ({})",
-                missing.len(),
-                names.join(", ")
-            ));
+            shared.say(why, "запреты на время простоя: нет файлов", || {
+                format!(
+                    "запреты на время простоя ({why}): пропущено {} — их файлов нет на диске ({})",
+                    missing.len(),
+                    names.join(", ")
+                )
+            });
         }
 
         let outcome = wfp::Standing::open().and_then(|standing| standing.sync(&permitted));
@@ -873,10 +1579,9 @@ impl Shared {
                 let total = standing.len();
                 *shared.standing.lock().unwrap_or_else(|e| e.into_inner()) = standing;
                 for (app, reason) in &change.failed {
-                    shared.store.log(&format!(
-                        "запреты на время простоя: {} НЕ закрыт — {reason}",
-                        app.display()
-                    ));
+                    shared.say(why, "запреты на время простоя: сбои", || {
+                        format!("запреты на время простоя: {} НЕ закрыт — {reason}", app.display())
+                    });
                 }
                 if !change.added.is_empty() || !change.removed.is_empty() || why == "старт" {
                     let names = |apps: &[std::path::PathBuf]| {
@@ -885,21 +1590,27 @@ impl Shared {
                             .collect::<Vec<_>>()
                             .join(", ")
                     };
-                    shared.store.log(&format!(
-                        "запреты на время простоя ({why}): приложений под запретом {total}; \
-                         добавлено {}{}; снято {}{}. Пока служба работает, запреты перекрыты \
-                         её разрешениями; не станет службы — этим приложениям останется только \
-                         локальная сеть",
-                        change.added.len(),
-                        if change.added.is_empty() { String::new() } else { format!(" ({})", names(&change.added)) },
-                        change.removed.len(),
-                        if change.removed.is_empty() { String::new() } else { format!(" ({})", change.removed.join(", ")) },
-                    ));
+                    shared.say(why, "запреты на время простоя", || {
+                        format!(
+                            "запреты на время простоя ({why}): приложений под запретом {total}; \
+                             добавлено {}{}; снято {}{}. Пока служба работает, запреты перекрыты \
+                             её разрешениями; не станет службы — этим приложениям останется только \
+                             локальная сеть",
+                            change.added.len(),
+                            if change.added.is_empty() { String::new() } else { format!(" ({})", names(&change.added)) },
+                            change.removed.len(),
+                            if change.removed.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", change.removed.join(", "))
+                            },
+                        )
+                    });
                 }
             }
-            Err(e) => shared.store.log(&format!(
-                "запреты на время простоя ({why}): НЕ обновлены — {e}. Что стояло, то и стоит"
-            )),
+            Err(e) => shared.say(why, "запреты на время простоя: сбои", || {
+                format!("запреты на время простоя ({why}): НЕ обновлены — {e}. Что стояло, то и стоит")
+            }),
         }
     }
 
@@ -932,55 +1643,160 @@ impl Shared {
             return;
         }
         let today = crate::store::today();
-        // `Some(обновлён ли день)` — программа уже известна.
-        let known = {
+        let learnt = {
             let mut learned = shared.learned.lock().unwrap_or_else(|e| e.into_inner());
-            let images = learned.entry(rule.to_owned()).or_default();
-            match images.get_mut(&key) {
-                Some(known) => {
-                    let touched = known.last_seen < today;
-                    if touched {
-                        known.last_seen = today;
-                        shared.learned_dirty.store(true, Ordering::Release);
+            let touched = learned.get_mut(rule).and_then(|images| images.get_mut(&key)).map(|known| {
+                let touched = known.last_seen < today;
+                if touched {
+                    known.last_seen = today;
+                    shared.learned_dirty.store(true, Ordering::Release);
+                }
+                touched
+            });
+            match touched {
+                Some(touched) => Learnt::Known { touched },
+                // Предел — до записи: сотни образов под правилом значат, что
+                // учится что-то пересобираемое, а каждый выученный — фильтры
+                // на каждом пересмотре запретов.
+                None => match crate::store::room_for(&learned, rule) {
+                    Ok(()) => {
+                        learned
+                            .entry(rule.to_owned())
+                            .or_default()
+                            .insert(key, crate::store::LearnedImage::new(image.to_owned(), today));
+                        Learnt::New
                     }
-                    Some(touched)
-                }
-                None => {
-                    images.insert(key, crate::store::LearnedImage::new(image.to_owned(), today));
-                    None
-                }
+                    Err(full) => Learnt::Full(full),
+                },
             }
         };
-        if let Some(touched) = known {
-            // Первый за сегодня — записать; кто занял день, тот и пишет.
-            // Не завёлся поток — допишет следующая запись или остановка.
-            if touched && shared.learned_written.swap(today, Ordering::AcqRel) != today {
-                let worker = shared.clone();
-                let spawned =
-                    std::thread::Builder::new().name("standing".into()).spawn(move || worker.persist_learned());
-                if let Err(e) = spawned {
-                    eprintln!("не удалось завести поток записи виденных программ: {e}");
+        match learnt {
+            Learnt::Known { touched } => {
+                // Первый за сегодня — записать; кто занял день, тот и пишет.
+                // Не завёлся поток — допишет следующая запись или остановка.
+                if touched && shared.learned_written.swap(today, Ordering::AcqRel) != today {
+                    Shared::request_standing(shared, Chores { learned: true, ..Chores::default() });
                 }
             }
+            Learnt::Full(full) => shared.learned_full(rule, full, image),
+            Learnt::New => {
+                shared.store.log(&format!(
+                    "под правилом {rule} замечена программа {} — на время простоя службы сеть ей \
+                     будет закрыта",
+                    image.display()
+                ));
+                // И запись на диск — в потоке пересмотра: она ждёт сброса
+                // файла на диск, а держать столько пакет нельзя.
+                Shared::request_standing(
+                    shared,
+                    Chores { learned: true, review: Some("новая программа под правилом"), ..Chores::default() },
+                );
+            }
+        }
+    }
+
+    /// Новую программу под правилом `rule` не запомнить: места нет (см.
+    /// `store::room_for`). Строка журнала — одна на правило (или на общий
+    /// предел) за время работы службы, а не по строке на каждую программу:
+    /// упёрлось в предел как раз то, что плодит образы десятками.
+    fn learned_full(&self, rule: &str, full: crate::store::Full, image: &std::path::Path) {
+        let key = match full {
+            crate::store::Full::Rule => rule.to_owned(),
+            crate::store::Full::Total => String::new(),
+        };
+        if !self.learned_full_noted.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
             return;
         }
-        shared.store.log(&format!(
-            "под правилом {rule} замечена программа {} — на время простоя службы сеть ей \
-             будет закрыта",
-            image.display()
+        let limit = match full {
+            crate::store::Full::Rule => {
+                format!("под правилом {rule} их уже {}", crate::store::LEARNED_PER_RULE)
+            }
+            crate::store::Full::Total => format!("всего их уже {}", crate::store::LEARNED_TOTAL),
+        };
+        self.store.log(&format!(
+            "программы под правилами больше не запоминаются: {limit} (первая не запомненная — {}). \
+             Новым сеть не закрывается ни на время простоя службы, ни, у правил с «блокировать \
+             мимо VPN», пока сломан путь B — их соединения тогда пойдут мимо VPN. Давно не \
+             виденные забываются через {} дней, и место освободится",
+            image.display(),
+            crate::store::FORGET_AFTER_DAYS
         ));
-        // И запись на диск — в том же потоке, что и пересмотр: она ждёт
-        // сброса файла на диск, а держать столько пакет нельзя.
+    }
+
+    /// Отдать работу потоку пересмотра запретов: запись виденных программ,
+    /// программ «сами по себе» и сам пересмотр (`refresh_standing`).
+    ///
+    /// Поток один на всех: раньше каждая новая программа заводила свой, и
+    /// каждый делал полный пересмотр — приложение, запустившее сотню новых
+    /// программ, получало сотню потоков, по очереди ждущих замка. Пришедшее,
+    /// пока поток работает, он сделает следующим кругом: просьбы
+    /// складываются, а не множатся.
+    fn request_standing(shared: &Arc<Shared>, chores: Chores) {
+        {
+            let mut queue = shared.standing_queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.pending.add(chores);
+            if queue.running {
+                return;
+            }
+            queue.running = true;
+        }
         let worker = shared.clone();
-        let spawned = std::thread::Builder::new().name("standing".into()).spawn(move || {
-            worker.persist_learned();
-            Shared::refresh_standing(&worker, "новая программа под правилом");
-        });
+        let spawned = std::thread::Builder::new().name("standing".into()).spawn(move || Shared::do_standing(&worker));
         if let Err(e) = spawned {
             // Запрет встанет при следующем пересмотре — при правке списка
-            // или старте службы; программа записывается здесь же.
+            // или старте службы; записи на диск делаются здесь же. Пересмотр
+            // здесь не делается: сюда приходят из потоков перехвата, иногда
+            // с пакетом в руках.
             eprintln!("не удалось завести поток запретов: {e}");
-            shared.persist_learned();
+            let chores = {
+                let mut queue = shared.standing_queue.lock().unwrap_or_else(|e| e.into_inner());
+                queue.running = false;
+                let mut chores = std::mem::take(&mut queue.pending);
+                // Пересмотр остаётся ждать следующей просьбы.
+                queue.pending.review = chores.review.take();
+                chores
+            };
+            if chores.alone {
+                shared.persist_alone();
+            }
+            if chores.learned {
+                shared.persist_learned();
+            }
+        }
+    }
+
+    /// Поток пересмотра: делает накопившееся, пока просьбы идут.
+    fn do_standing(shared: &Arc<Shared>) {
+        // Упавший пересмотр не должен оставить очередь «занятой»: иначе ни
+        // одна следующая просьба потока бы не завела.
+        struct Release<'a>(&'a Mutex<StandingQueue>);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+                }
+            }
+        }
+        let _release = Release(&shared.standing_queue);
+        loop {
+            let chores = {
+                let mut queue = shared.standing_queue.lock().unwrap_or_else(|e| e.into_inner());
+                let chores = std::mem::take(&mut queue.pending);
+                if chores.is_empty() {
+                    queue.running = false;
+                    return;
+                }
+                chores
+            };
+            if chores.alone {
+                shared.persist_alone();
+            }
+            if chores.learned {
+                shared.persist_learned();
+            }
+            if let Some(why) = chores.review {
+                Shared::refresh_standing(shared, why);
+            }
         }
     }
 
@@ -1020,24 +1836,17 @@ impl Shared {
             image.display(),
             if forgotten { "; запрет снимается" } else { "" }
         ));
-        // Запись на диск и пересмотр запретов — в своём потоке, как и в
+        // Запись на диск и пересмотр запретов — в потоке пересмотра, как и в
         // `learn`: сюда приходят и из потоков движка, и из потока ETW, а
         // запись ждёт сброса файла на диск.
-        let worker = shared.clone();
-        let spawned = std::thread::Builder::new().name("standing".into()).spawn(move || {
-            worker.persist_alone();
-            if forgotten {
-                worker.persist_learned();
-                Shared::refresh_standing(&worker, "программа работает и сама по себе");
-            }
-        });
-        if let Err(e) = spawned {
-            eprintln!("не удалось завести поток запретов: {e}");
-            shared.persist_alone();
-            if forgotten {
-                shared.persist_learned();
-            }
-        }
+        Shared::request_standing(
+            shared,
+            Chores {
+                alone: true,
+                learned: forgotten,
+                review: forgotten.then_some("программа работает и сама по себе"),
+            },
+        );
     }
 
     /// Процесс запущен и под присмотр не принят. Если это программа, которую
@@ -1099,12 +1908,19 @@ impl Shared {
     /// обычным пересмотром состояния — тем же, что снимает запреты, когда
     /// туннель возвращается.
     fn check_killswitch(shared: &Arc<Shared>, app: &std::path::Path) -> Result<(), String> {
+        let unavailable = || "движок фильтрации недоступен: нужны права администратора".to_owned();
+        if shared.guard.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return Err(unavailable());
+        }
+        // Знак — без замка, как и в `refresh_killswitch`; сетевой путь он
+        // не открывает и отвечает отказом (с `diagnostics.allow` проверку
+        // может попросить любой пользователь).
+        let app_id = wfp::AppId::of(app)?;
         {
             let mut guard = shared.guard.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(guard) = guard.as_mut() else {
-                return Err("движок фильтрации недоступен: нужны права администратора".to_owned());
-            };
-            guard.block(app)?;
+            let Some(guard) = guard.as_mut() else { return Err(unavailable()) };
+            guard.block_as(app, &app_id)?;
+            shared.killswitch_blocked.store(guard.blocked(), Ordering::Release);
         }
         shared.store.log(&format!("kill-switch: проверка на {}", app.display()));
 
@@ -1120,33 +1936,147 @@ impl Shared {
         Ok(())
     }
 
+    /// Сеанс движка фильтрации пропал (или не открылся при старте) —
+    /// открыть заново и поставить всё снова: запреты kill-switch и
+    /// разрешения «служба жива». Постоянные запреты живут в хранилище BFE и
+    /// перезапуск переживают — ради них одних пересматривать незачем, но
+    /// пересмотр запретов на время простоя заодно ставит и разрешения.
+    ///
+    /// Проверка сеанса (вызов RPC к BFE раз в `GUARD_CHECK`) — без замка
+    /// `guard`, по своей ссылке на сеанс (`wfp::Probe`): под этим замком
+    /// ставятся запреты при падении туннеля и ждать ответа BFE им незачем.
+    /// Гонки здесь нет: сеанс в `guard` меняет только этот поток
+    /// (`watch_guard`), а ссылка проверки держит хэндл открытым, даже если
+    /// бы его заменили, — проверяется тогда прежний, и замена под замком это
+    /// увидит (`Probe::is_of`).
+    ///
+    /// Под замком `guard` — только замена сеанса и сразу за ней разрешения
+    /// «служба жива» тем, у кого они были (знаки — заранее, без замка).
+    /// Иначе с закрытием прежнего сеанса приложения из списка остались бы
+    /// под одними постоянными запретами без сети, пока пересмотр не дойдёт
+    /// до них. Пересмотры — после, без замка и здесь же, синхронно:
+    /// `refresh_killswitch` и полный пересмотр запретов на время простоя
+    /// (`refresh_standing`) — он поправит то, что изменилось с прошлого.
+    fn revive_guard(shared: &Arc<Shared>) {
+        let probe = shared.guard.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(wfp::Guard::probe);
+        let had = probe.as_ref().map(wfp::Probe::health);
+        // Закрыть живой сеанс — снять все его фильтры, поэтому решение —
+        // по коду отказа и, если он непонятный, по повторам (`judge_guard`).
+        let had = match had {
+            None => false,
+            Some(health) => {
+                let mut doubt = shared.guard_doubt.lock().unwrap_or_else(|e| e.into_inner());
+                let (replace, note) = judge_guard(&mut doubt, health);
+                drop(doubt);
+                if let Some(note) = note {
+                    shared.store.log(&note);
+                }
+                if !replace {
+                    return;
+                }
+                true
+            }
+        };
+        let fresh = match wfp::Guard::open() {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                // О сеансе, не открывшемся при старте, уже сказано; о
+                // пропавшем — один раз, пока не откроется.
+                if had && !shared.guard_lost.swap(true, Ordering::AcqRel) {
+                    shared.store.log(&format!(
+                        "kill-switch: сеанс движка фильтрации пропал (служба BFE перезапускалась \
+                         или упала), а новый не открывается — {e}. Пробую раз в {} с",
+                        GUARD_CHECK.as_secs()
+                    ));
+                }
+                return;
+            }
+        };
+        // Пока открывали новый, прежний мог ожить (BFE ответила после
+        // отказа) — тогда не трогать его. Тоже без замка.
+        if probe.as_ref().is_some_and(|probe| probe.health() == wfp::Health::Alive) {
+            return;
+        }
+        // Кому разрешения стояли — тем и вернуть, знаки — до замка.
+        let permitted = shared.standing.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let prepared: Vec<(PathBuf, Result<wfp::AppId, String>)> = permitted
+            .into_iter()
+            .map(|app| {
+                let app_id = wfp::AppId::of(&app);
+                (app, app_id)
+            })
+            .collect();
+        let mut failed = Vec::new();
+        {
+            let mut guard = shared.guard.lock().unwrap_or_else(|e| e.into_inner());
+            // Сеанс в ячейке — тот, что проверяли (или его не было вовсе):
+            // менять его может только этот поток.
+            let same = match (guard.as_ref(), probe.as_ref()) {
+                (Some(guard), Some(probe)) => probe.is_of(guard),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return;
+            }
+            // Прежний сеанс закроется с последней ссылкой на него — ссылкой
+            // проверки, которую мы отпустим, когда запреты kill-switch уже
+            // встанут в новом: фильтров в нём уже нет, а если после
+            // непонятных отказов они там ещё живы, то до тех пор и держат.
+            let fresh = guard.insert(fresh);
+            shared.killswitch_blocked.store(0, Ordering::Release);
+            for (app, app_id) in &prepared {
+                let outcome = match app_id {
+                    Ok(app_id) => fresh.permit_alive_as(app, app_id).map(|_| ()),
+                    Err(e) => Err(e.clone()),
+                };
+                if let Err(e) = outcome {
+                    failed.push(format!("{} — {e}", app.display()));
+                }
+            }
+        }
+        guard_replaced(&mut shared.guard_doubt.lock().unwrap_or_else(|e| e.into_inner()));
+        shared.guard_lost.store(false, Ordering::Release);
+        shared.store.log(if had {
+            "kill-switch: сеанс движка фильтрации пропал (служба BFE перезапускалась или упала) — \
+             открыт заново, запреты и разрешения ставятся снова"
+        } else {
+            "kill-switch: движок фильтрации стал доступен — запреты и разрешения ставятся"
+        });
+        if !failed.is_empty() {
+            shared.store.log(&format!(
+                "запреты на время простоя: разрешения в новом сеансе вернулись не всем ({}); \
+                 пересмотр попробует ещё раз",
+                failed.join("; ")
+            ));
+        }
+        shared.refresh_killswitch();
+        drop(probe);
+        Shared::refresh_standing(shared, "сеанс движка фильтрации открыт заново");
+    }
+
+    /// Без замка `guard`: пересмотр запретов держит его, пока ставит
+    /// фильтры, а GetStatus ждать этого не должен.
     fn killswitch_on(&self) -> bool {
-        let guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().is_some_and(|guard| guard.blocked() > 0)
+        self.killswitch_blocked.load(Ordering::Acquire) > 0
     }
 
     fn broadcast(&self, event: Event) {
-        let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        // Отправка в канал отписавшегося клиента не удаётся — он и выпадает.
-        // Так же выпадает и тот, кто подписался, но не читает: его очередь
-        // полна, и копить для него события дальше значило бы растить
-        // память службы без предела. Его поток, скорее всего, завис на
-        // записи в канал (буфер канала полон): запись прерывается сторожем,
-        // иначе поток и место его пользователя висели бы, пока клиент жив.
-        subscribers.retain(|(tx, remote)| match tx.try_send(event.clone()) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
-                remote.doom();
-                false
-            }
-            Err(TrySendError::Disconnected(_)) => false,
-        });
+        // Подписчик, который не читает, выпадает (см. `Subscribers::send`).
+        // Его поток, скорее всего, завис на записи в канал (буфер канала
+        // полон): запись прерывается сторожем, иначе поток и место его
+        // пользователя висели бы, пока клиент жив. Прерывается — уже без
+        // замка подписок: `doom` берёт замок сторожа, а `subscribers` —
+        // последний замок, под ним других не берут.
+        let doomed = self.subscribers.lock().unwrap_or_else(|e| e.into_inner()).send(&event);
+        for remote in doomed {
+            remote.doom();
+        }
     }
 
     fn status(&self) -> Status {
-        // Замок kill-switch берётся первым и отпускается до замка
-        // состояния. Вложенно они берутся только в `refresh_killswitch`, и
-        // там порядок тот же: сначала фильтры, потом состояние.
+        self.sweep_processes();
+        // Kill-switch — по счётчику, без замка фильтров (`killswitch_on`).
         let killswitch = self.killswitch_on();
         // Так же и путь B: замок его ячейки берётся до замка состояния.
         let engine = self.policy_engine();
@@ -1161,6 +2091,13 @@ impl Shared {
         let vpns = self.vpn.states();
         // Два маленьких файла каталога данных — до замка состояния.
         let updates = crate::update::state(&self.store);
+        let divert_restarted = {
+            let restarts = self.restarts.lock().unwrap_or_else(|e| e.into_inner());
+            restarts.last.as_ref().and_then(|(at, why)| {
+                let ago = at.elapsed();
+                (ago < RESTART_SHOWN).then(|| restarted_text(restarts.count, ago, why))
+            })
+        };
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Счётчики движок ведёт по именам правил, а показывать надо цели.
         // Правила, которого в списке уже нет, в ответе нет: спрашивают о
@@ -1213,6 +2150,7 @@ impl Shared {
             vpns,
             build: vpnsplit_core::BUILD,
             divert_error: self.divert_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            divert_restarted,
             updates: Some(updates),
             per_rule_block: true,
         };
@@ -1306,12 +2244,40 @@ impl Shared {
     /// движок в ней лёг или из неё ушёл и остановился: иначе два вызова
     /// разом оба видели пустую ячейку и поднимали по движку. Список
     /// читается уже под ним — решает самый свежий.
+    ///
+    /// Сломанный движок в ячейке (`Engine::is_broken`) не перенацеливается,
+    /// а заменяется новым — так же, как это делает `restart_engine`.
     fn refresh_engine(shared: &Arc<Shared>, why: &str) {
+        let before = shared.divert_outage.load(Ordering::Acquire);
+        let moved = Shared::refresh_engine_serial(shared, why);
+        // Простой пути B после поломки кончился (движок поднят или больше не
+        // нужен), длится или побывал и кончился за этот самый вызов
+        // (сломанный движок заменён здесь же, `retire_broken` поставил
+        // запреты, а новый движок уже встал) — запреты на его время
+        // приводятся в согласие. Уже без `engine_serial`: пересмотр
+        // открывает файлы программ.
+        let after = shared.divert_outage.load(Ordering::Acquire);
+        if outage_review_needed(before, moved, after) {
+            shared.refresh_killswitch_for(why);
+        }
+    }
+
+    /// Ставит или снимает простой пути B (`divert_outage`). `true` — значение
+    /// изменилось, и кто бы его ни менял, после этого обязан пересмотр
+    /// kill-switch (`refresh_killswitch`): иначе запреты простоя остались бы
+    /// при работающем перехвате или не встали бы при сломанном.
+    fn set_outage(&self, on: bool) -> bool {
+        self.divert_outage.swap(on, Ordering::AcqRel) != on
+    }
+
+    /// Тело `refresh_engine` — под `engine_serial`. `true` — за вызов менялся
+    /// простой пути B (`set_outage`), даже если вернулся к прежнему.
+    fn refresh_engine_serial(shared: &Arc<Shared>, why: &str) -> bool {
         let _serial = shared.engine_serial.lock().unwrap_or_else(|e| e.into_inner());
         // Служба уходит: движок, поднятый сейчас, остановить было бы уже
         // некому.
         if shared.leaving.load(std::sync::atomic::Ordering::Acquire) {
-            return;
+            return false;
         }
         let (targets, mode, open) = {
             let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1320,10 +2286,11 @@ impl Shared {
         if mode != vpnsplit_core::Mode::OnlySelected && !targets.is_empty() {
             // Молчать здесь нельзя: пользователь считал бы, что защита
             // стоит, а она стоит не на то.
-            shared.store.log(
+            shared.say(why, "путь B: режим", || {
                 "путь B: режим «всё, кроме выбранных» не поддерживается — \
-                 правила применены как «только выбранные»",
-            );
+                 правила применены как «только выбранные»"
+                    .to_owned()
+            });
         }
 
         // Движок опыта трогать нельзя: он живёт отведённые ему секунды, и
@@ -1334,33 +2301,83 @@ impl Shared {
         };
         if experiment {
             if !targets.is_empty() {
-                shared
-                    .store
-                    .log(&format!("{why}: путь B занят опытом; правила подхватятся после него"));
+                shared.say(why, "путь B", || format!("{why}: путь B занят опытом; правила подхватятся после него"));
             }
-            return;
+            return false;
         }
 
         if targets.is_empty() {
+            // Перенимать у сломавшегося движка больше некому и нечего:
+            // правил нет, а с ними уходит и родословная.
+            shared.carried.lock().unwrap_or_else(|e| e.into_inner()).take();
             // Забрать движок из ячейки и только потом останавливать:
             // остановка ждёт рабочие потоки, а они на каждый запуск
             // процесса спрашивают ячейку.
             let gone = shared.engine.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(slot) = gone {
+            if let Some(slot) = &gone {
                 let stats = slot.engine.stop();
-                shared.store.log(&format!(
-                    "{why}: правил пути B не осталось, перехват выключен. {}",
-                    crate::redirect::describe(&stats)
-                ));
+                shared.say(why, "путь B", || {
+                    format!(
+                        "{why}: правил пути B не осталось, перехват выключен. {}",
+                        crate::redirect::describe(&stats)
+                    )
+                });
             }
-            return;
+            // И вести без перехвата больше некого: запреты простоя снимутся.
+            // После остановки: сломавшийся поток этого движка, если он ещё
+            // докладывал о поломке (`watch_breakdown`), ставил отметку до
+            // того, как остановка его дождалась, — последнее слово за нами.
+            return shared.set_outage(false);
         }
 
         let watch = crate::redirect::Watch::Rules(targets);
-        if let Some(engine) = shared.engine() {
-            engine.set_open(open);
-            engine.retarget(watch);
-            return;
+        // Номер поломки, если сломанный движок заменяется здесь же.
+        let mut retired = None;
+        // Менялся ли простой за этот вызов (см. возвращаемое значение).
+        let mut moved = false;
+        match shared.engine() {
+            Some(engine) if !engine.is_broken() => {
+                engine.set_open(open);
+                engine.retarget(watch);
+                // Движок работает — простоя нет (и запреты на его время,
+                // если остались, снимет `refresh_engine`). Но, пока он
+                // перенацеливался, его поток мог сломаться и, найдя движок в
+                // ячейке, уже поставить отметку и запреты и отпустить ручки
+                // (`watch_breakdown`, без `engine_serial`): снятие после
+                // этого затёрло бы их — отсюда перепроверка поломки.
+                return outage_cleared_behind(|on| shared.set_outage(on), || {}, || engine.is_broken());
+            }
+            // Сломанный движок перенацеливать бесполезно: его ручки
+            // отпущены, новых он не открывает, и каждое новое соединение
+            // приложений из списка он ронял бы до перезапуска службы. Так
+            // бывает, если поток перезапуска не завёлся (`watch_breakdown`)
+            // или ещё не дошёл до замка, — заменить его здесь же. Это
+            // движок списка: опыт отсеян выше.
+            Some(_) => {
+                let slot = shared.engine.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(slot) = slot {
+                    let (epoch, _) = Shared::retire_broken(shared, slot, "сломан, заменяется по правке списка");
+                    // Пауза не выжидается: правят список — пробуем сразу.
+                    shared.restarts.lock().unwrap_or_else(|e| e.into_inner()).paused_until = None;
+                    retired = Some(epoch);
+                    // Запреты простоя поставлены; новый движок, поднявшись
+                    // ниже, снимет отметку, и `refresh_engine` должен
+                    // пересмотреть запреты, хотя до и после отметки нет.
+                    moved = true;
+                }
+            }
+            None => {}
+        }
+        // Перехват ломался раз за разом и выжидает (`restart_pause`): движок
+        // поднимет поток перезапуска, когда пауза кончится, — по списку,
+        // каким он будет тогда.
+        let paused = {
+            let restarts = shared.restarts.lock().unwrap_or_else(|e| e.into_inner());
+            restarts.paused_until.is_some_and(|until| std::time::Instant::now() < until)
+        };
+        if paused {
+            shared.say(why, "путь B", || format!("{why}: путь B поднимется после паузы перезапуска"));
+            return moved;
         }
 
         // Слушатель держит службу слабой ссылкой: движок лежит в самой
@@ -1398,6 +2415,13 @@ impl Shared {
         if first {
             engine.restore(&shared.store.take_family());
         }
+        // Прежний движок сломался — его подопечные и уведённые потоки
+        // переходят к новому (`Engine::inherit`).
+        let carried = shared.carried.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(old) = &carried {
+            engine.inherit(old);
+        }
+        Shared::watch_breakdown(shared, &engine);
         // Кому без VPN можно напрямую — тоже до первого пакета.
         engine.set_open(open);
         // И дорожки — до начала: первое же соединение должно уйти в своё
@@ -1409,16 +2433,69 @@ impl Shared {
         if let Err(e) = engine.start() {
             // Без прав администратора или без драйвера путь B не
             // поднимается. Это не повод падать, но и делать вид, что
-            // приложения уведены, нельзя.
-            shared
-                .store
-                .log(&format!("{why}: путь B НЕ поднялся — {e}. Приложения из списка идут мимо туннеля"));
-            *shared.divert_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
-            return;
+            // приложения уведены, нельзя. После поломки подъём повторяется
+            // (`restart_engine`) — о каждой попытке журналу не нужно.
+            let failed = {
+                let mut restarts = shared.restarts.lock().unwrap_or_else(|e| e.into_inner());
+                restarts.failed_starts += 1;
+                restarts.failed_starts
+            };
+            let outage = shared.divert_outage.load(Ordering::Acquire);
+            if crate::redirect::worth_logging(failed) {
+                let whom = if outage {
+                    "Приложениям пути B, которым велено блокироваться без VPN, сеть закрыта до \
+                     его подъёма; остальные из списка идут мимо туннеля"
+                } else {
+                    "Приложения из списка идут мимо туннеля"
+                };
+                shared.store.log(&format!("{why}: путь B НЕ поднялся (попытка {failed} подряд) — {e}. {whom}"));
+            }
+            *shared.divert_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(if outage {
+                format!("{e} (перехват сломался и пока не поднят заново; служба пробует снова)")
+            } else {
+                e
+            });
+            // Перенять у сломавшегося — дело следующего, кто поднимет движок.
+            if carried.is_some() {
+                *shared.carried.lock().unwrap_or_else(|e| e.into_inner()) = carried;
+            }
+            // Сломанный движок заменялся здесь, и потока, который повторил
+            // бы подъём, у этой поломки нет (`retire_broken` сменил номер, и
+            // прежний поток уйдёт) — завести. Не завёлся — подъём будет при
+            // следующей правке списка, а запреты простоя стоят.
+            if let Some(epoch) = retired {
+                let service = Arc::downgrade(shared);
+                let pause = restart_pause(2);
+                let spawned = std::thread::Builder::new()
+                    .name("pathb-restart".into())
+                    .spawn(move || Shared::keep_restarting(&service, epoch, pause));
+                if let Err(e) = spawned {
+                    shared.store.log(&format!(
+                        "путь B: НЕ удалось завести поток перезапуска перехвата ({e}); перехват \
+                         поднимется со следующей правкой списка или перезапуском службы"
+                    ));
+                }
+            }
+            return moved;
         }
         *shared.divert_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *shared.engine.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(EngineSlot { engine: engine.clone(), from_policy: true });
+        {
+            let mut restarts = shared.restarts.lock().unwrap_or_else(|e| e.into_inner());
+            restarts.paused_until = None;
+            restarts.failed_starts = 0;
+        }
+        // Перехват снова стоит: запреты на время простоя снимет `refresh_engine`.
+        // Отметка снимается до того, как движок лёг в ячейку, а после —
+        // проверка, не сломался ли он уже (`outage_cleared_behind`). Снятая
+        // после ячейки отметка могла бы затереть уже поставленную.
+        moved |= outage_cleared_behind(
+            |on| shared.set_outage(on),
+            || {
+                *shared.engine.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(EngineSlot { engine: engine.clone(), from_policy: true });
+            },
+            || engine.is_broken(),
+        );
         shared.store.log(&format!("{why}: путь B поднят по списку"));
         // Служба стартовала, а приложения из списка уже работали: их
         // соединения, открытые без неё (или уведённые прежним её
@@ -1428,6 +2505,233 @@ impl Shared {
         // правило при открытом приложении — не повод рвать его соединения.
         if first {
             engine.offer_at_start();
+        }
+        moved
+    }
+
+    /// Чтобы поломка движка (поток перехвата вышел без команды) не
+    /// осталась молчаливой: служба пересоздаёт движок (`restart_engine`).
+    ///
+    /// Сообщает о поломке сам сломавшийся поток, и остановка движка ждёт в
+    /// том числе его, — поэтому перезапуск идёт в своём потоке. Служба и
+    /// движок держатся слабыми ссылками: движок лежит в службе.
+    ///
+    /// Но запреты простоя (`divert_outage`, kill-switch) ставятся здесь же,
+    /// синхронно: движок зовёт нас **до** того, как отпустит ручки
+    /// сломавшегося потока (`redirect::Engine::broke`). Пока они не
+    /// отпущены, их пакеты лежат в очереди, которую никто не читает, —
+    /// мимо VPN не уходит ничего. Отпусти он их раньше, всё время до
+    /// запретов из потока перезапуска (а он ещё ждёт `engine_serial`)
+    /// новые соединения приложений пути B шли бы напрямую, уведённые —
+    /// с домашним адресом, имена — домашнему серверу.
+    ///
+    /// Под какими замками это можно. Сломавшийся поток замков движка не
+    /// держит (его задача уже вернулась). Его ждёт остановка движка
+    /// (`Engine::stop`), а её зовут под `engine_serial` (и `family_serial`
+    /// при уходе службы) — поэтому здесь ни того, ни другого не берётся.
+    /// Пересмотр kill-switch берёт `guard`, `learned`, `state` и ячейку
+    /// движка; под ними никто движок не останавливает и его потоков не
+    /// ждёт, так что взаимной блокировки нет. Тяжёлое в пересмотре (знаки
+    /// приложений) — без замков службы и тем более движка; остановка,
+    /// ждущая этот поток, подождёт его.
+    ///
+    /// Отметка ставится только движку, который всё ещё лежит в ячейке как
+    /// движок списка: опыт запретов не заводит, а остановленный и
+    /// вынутый — уже не наш. Кто вынул движок из ячейки, тот остановит его
+    /// и дождётся этого потока, а потом сам решит об отметке
+    /// (`refresh_engine_serial` пишет её после остановки, `retire_broken`
+    /// ставит и так) — поставленная здесь не переживёт его решения.
+    fn watch_breakdown(shared: &Arc<Shared>, engine: &Arc<crate::redirect::Engine>) {
+        let service = Arc::downgrade(shared);
+        let broken = Arc::downgrade(engine);
+        engine.set_on_broken(Box::new(move |why: &str| {
+            let closed = match service.upgrade() {
+                Some(shared) if !shared.leaving.load(Ordering::Acquire) => {
+                    let ours = broken.upgrade().is_some_and(|engine| {
+                        shared.policy_engine().is_some_and(|current| Arc::ptr_eq(&current, &engine))
+                    });
+                    if ours {
+                        shared.set_outage(true);
+                        shared.refresh_killswitch();
+                    }
+                    ours
+                }
+                _ => false,
+            };
+            let (restarter, engine, why) = (service.clone(), broken.clone(), why.to_owned());
+            let spawned = std::thread::Builder::new()
+                .name("pathb-restart".into())
+                .spawn(move || Shared::restart_engine(&restarter, &engine, &why));
+            let (Err(e), Some(shared)) = (spawned, service.upgrade()) else { return };
+            // Поток не завёлся — сломанный движок остаётся в ячейке, пока его
+            // не заменит `refresh_engine` при правке списка. До тех пор
+            // приложениям пути B закрыта сеть, как на любой простой после
+            // поломки (запреты уже поставлены выше). Не наш движок (опыт,
+            // уже вынутый из ячейки, служба уходит) — сказать только о потоке.
+            if !closed {
+                shared.store.log(&format!("путь B: НЕ удалось завести поток перезапуска перехвата ({e})"));
+                return;
+            }
+            shared.store.log(&format!(
+                "путь B: НЕ удалось завести поток перезапуска перехвата ({e}); перехват \
+                 поднимется со следующей правкой списка или перезапуском службы. До тех пор \
+                 приложениям пути B, которым велено блокироваться без VPN, сеть закрыта"
+            ));
+        }));
+    }
+
+    /// Забрать сломанный движок списка: под `engine_serial`, который держит
+    /// вызывающий, а `slot` уже вынут из ячейки.
+    ///
+    /// Сначала запреты на время простоя (`divert_outage`), потом остановка:
+    /// у остановленного движка ручек нет, и приложения пути B без запретов
+    /// пошли бы мимо VPN. Новый движок перенимает у сломанного родословную и
+    /// уведённые потоки (`carried`). Возвращает номер поломки и паузу перед
+    /// подъёмом нового (`restart_pause`).
+    fn retire_broken(shared: &Arc<Shared>, slot: EngineSlot, why: &str) -> (u64, std::time::Duration) {
+        // Обычно отметка и запреты уже стоят — их поставил сломавшийся поток,
+        // докладывая о поломке (`watch_breakdown`); пересмотр тогда ничего
+        // не меняет. Порядок `engine_serial` → `guard` разрешён (обратного нет).
+        shared.set_outage(true);
+        shared.refresh_killswitch();
+        let stats = slot.engine.stop();
+        shared.store.log(&format!(
+            "путь B: перехват сломался ({why}) — движок остановлен. {}",
+            crate::redirect::describe(&stats)
+        ));
+        let now = std::time::Instant::now();
+        let (epoch, pause) = {
+            let mut restarts = shared.restarts.lock().unwrap_or_else(|e| e.into_inner());
+            let since = restarts.last.as_ref().map(|(at, _)| now.saturating_duration_since(*at));
+            restarts.streak = restart_streak(restarts.streak, since);
+            restarts.count += 1;
+            restarts.last = Some((now, why.to_owned()));
+            restarts.epoch += 1;
+            (restarts.epoch, restart_pause(restarts.streak))
+        };
+        *shared.carried.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot.engine);
+        (epoch, pause)
+    }
+
+    /// Движок `broken` сломался: остановить его и поднять новый.
+    ///
+    /// Остановка — под `engine_serial`, как всякое «забрать и остановить»
+    /// (`retire_broken`). Если движки ломаются подряд, новый поднимается
+    /// после паузы (`restart_pause`); если не поднимается (WinDivert
+    /// перезагрузила или выгрузила другая программа), подъём повторяется с
+    /// растущей паузой (`keep_restarting`). Всё это время остальные пакеты
+    /// машины ходят, как без перехвата, а приложениям пути B, которым велено
+    /// блокироваться без VPN, kill-switch закрывает сеть и при живом туннеле
+    /// (`divert_outage`). Это видно и в журнале, и в окне (`divert_error`,
+    /// `divert_restarted`).
+    fn restart_engine(
+        service: &std::sync::Weak<Shared>,
+        broken: &std::sync::Weak<crate::redirect::Engine>,
+        why: &str,
+    ) {
+        let Some(shared) = service.upgrade() else { return };
+        let (epoch, pause) = {
+            let _serial = shared.engine_serial.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.leaving.load(Ordering::Acquire) {
+                return;
+            }
+            // Только если в ячейке всё ещё он: его могли уже остановить
+            // правкой списка или остановкой службы — или уже заменить
+            // (`refresh_engine`).
+            let slot = {
+                let mut cell = shared.engine.lock().unwrap_or_else(|e| e.into_inner());
+                let current = cell.as_ref().is_some_and(|slot| {
+                    broken.upgrade().is_some_and(|engine| Arc::ptr_eq(&slot.engine, &engine))
+                });
+                if current { cell.take() } else { None }
+            };
+            let Some(slot) = slot else { return };
+            if !slot.from_policy {
+                // Опыт не перезапускается: его поток сам вернёт движок по
+                // списку, когда время выйдет, — а до тех пор это сделаем мы.
+                let stats = slot.engine.stop();
+                shared.store.log(&format!(
+                    "путь B: перехват опыта сломался ({why}) — движок остановлен. {}",
+                    crate::redirect::describe(&stats)
+                ));
+                (None, std::time::Duration::ZERO)
+            } else {
+                let (epoch, pause) = Shared::retire_broken(&shared, slot, why);
+                if !pause.is_zero() {
+                    let streak = {
+                        let mut restarts = shared.restarts.lock().unwrap_or_else(|e| e.into_inner());
+                        restarts.paused_until = Some(std::time::Instant::now() + pause);
+                        restarts.streak
+                    };
+                    shared.store.log(&format!(
+                        "путь B: перехват ломается раз за разом ({streak}-й раз подряд) — новый \
+                         движок через {} с; до тех пор пакеты идут без перехвата, а приложениям \
+                         пути B, которым велено блокироваться без VPN, сеть закрыта",
+                        pause.as_secs()
+                    ));
+                    *shared.divert_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                        "перехват сломался ({why}) и будет поднят заново через {} с; до тех пор \
+                         приложениям пути B сеть закрыта",
+                        pause.as_secs()
+                    ));
+                }
+                (Some(epoch), pause)
+            }
+        };
+        match epoch {
+            Some(epoch) => {
+                drop(shared);
+                Shared::keep_restarting(service, epoch, pause);
+            }
+            None => {
+                Shared::refresh_engine(&shared, "после сбоя опыта");
+                let live = shared.engine().map(|engine| engine.live_rules()).unwrap_or_default();
+                shared.broadcast(Event::SupervisedChanged(shared.supervised_among(&live)));
+            }
+        }
+    }
+
+    /// Поднимает движок после поломки `epoch`: выждав `pause` — и снова и
+    /// снова с растущей паузой, пока он не поднимется. Ждать правки списка
+    /// нельзя: до подъёма приложениям пути B закрыта сеть (а тем, кому без
+    /// VPN разрешено напрямую, — идут мимо VPN).
+    ///
+    /// Уходит, когда простоя больше нет (движок поднят, правил пути B не
+    /// осталось), служба уходит или случилась новая поломка — её ведёт
+    /// свой поток.
+    fn keep_restarting(service: &std::sync::Weak<Shared>, epoch: u64, mut pause: std::time::Duration) {
+        let mut attempt: u32 = 1;
+        loop {
+            if !pause.is_zero() {
+                if let Some(shared) = service.upgrade() {
+                    // Окно должно увидеть, что перехвата нет. Своего события
+                    // для этого нет (окно прежней версии рвало бы подписку
+                    // на незнакомом); `SupervisedChanged` и так зовёт его
+                    // перечитать состояние, а под правилами без движка и
+                    // правда никого.
+                    shared.broadcast(Event::SupervisedChanged(Vec::new()));
+                }
+                // Службу на время паузы не держим: иначе она не смогла бы уйти.
+                std::thread::sleep(pause);
+            }
+            let Some(shared) = service.upgrade() else { return };
+            if shared.leaving.load(Ordering::Acquire)
+                || shared.restarts.lock().unwrap_or_else(|e| e.into_inner()).epoch != epoch
+            {
+                return;
+            }
+            Shared::refresh_engine(&shared, "после сбоя перехвата");
+            // Окно — перечитать состояние: перехват перезапущен (или не поднялся).
+            let live = shared.engine().map(|engine| engine.live_rules()).unwrap_or_default();
+            shared.broadcast(Event::SupervisedChanged(shared.supervised_among(&live)));
+            if !shared.divert_outage.load(Ordering::Acquire) {
+                return;
+            }
+            // Не поднялся (или ячейку занял опыт): `refresh_engine` сказал
+            // почему — с ограничением частоты — и оставил это в
+            // `divert_error`. Ещё раз — после паузы.
+            attempt = attempt.saturating_add(1);
+            pause = restart_pause(attempt);
         }
     }
 
@@ -1452,6 +2756,7 @@ impl Shared {
                 None,
                 None,
             );
+            Shared::watch_breakdown(shared, &engine);
             engine.start()?;
             *shared.engine.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(EngineSlot { engine, from_policy: false });
@@ -1698,6 +3003,47 @@ impl Shared {
         ));
     }
 
+    /// Выбрасывает записи о процессах, которых больше нет, — не чаще раза в
+    /// `PROCESS_SWEEP_EVERY`, по вопросу о состоянии. Запись снимает событие
+    /// о завершении, а ETW теряет события при переполнении буферов: без этой
+    /// чистки «призрак» жил в окне и в счёте приложений до перезапуска
+    /// службы (или пока номер не достанется процессу из списка).
+    fn sweep_processes(&self) {
+        {
+            let mut last = self.processes_swept.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|at| at.elapsed() < PROCESS_SWEEP_EVERY) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let tracked = self.state.lock().unwrap_or_else(|e| e.into_inner()).processes.tracked();
+        if tracked.is_empty() {
+            return;
+        }
+        // Опрос ядра — без замка состояния. Снимок — раньше опроса: процесс,
+        // умерший между ними, доживёт до следующей чистки, а не наоборот.
+        let Some(listed) = listed_processes() else { return };
+        let dead: Vec<(u32, Option<u64>)> = tracked
+            .into_iter()
+            .filter(|(pid, _, created)| !process_lives(*pid, *created, &listed))
+            .map(|(pid, _, created)| (pid, created))
+            .collect();
+        if dead.is_empty() {
+            return;
+        }
+        let gone = self.state.lock().unwrap_or_else(|e| e.into_inner()).processes.forget(&dead);
+        if gone.is_empty() {
+            return;
+        }
+        self.store.log(&format!(
+            "процессы: забыто {} — их больше нет, а события о завершении не было",
+            gone.len()
+        ));
+        for pid in gone {
+            self.broadcast(Event::ProcessGone { pid });
+        }
+    }
+
     fn process_stopped(&self, pid: u32) {
         let gone = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1722,15 +3068,16 @@ impl Shared {
         let alive: Vec<u32> = found.iter().chain(&pending).map(|(pid, _)| *pid).collect();
         // Опрос «жив ли процесс» идёт вне замка: это обращение к ядру,
         // и держать на нём общее состояние незачем.
-        let dropped = procs::stale(&tracked, &alive, &policy, |pid| {
-            vpnsplit_net::proc::image_path(pid).is_some()
+        // Снимок для тех, кого обход не нашёл: не открылся — ещё не умер
+        // (`process_lives`). Снимка нет — забываются только те, чьего
+        // правила больше нет.
+        let listed = if tracked.is_empty() { Some(HashSet::new()) } else { listed_processes() };
+        let dropped = procs::stale(&tracked, &alive, &policy, |pid, created| match &listed {
+            Some(listed) => process_lives(pid, created, listed),
+            None => true,
         });
         if !dropped.is_empty() {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .processes
-                .forget(&dropped);
+            let dropped = self.state.lock().unwrap_or_else(|e| e.into_inner()).processes.forget(&dropped);
             for pid in dropped {
                 self.broadcast(Event::ProcessGone { pid });
             }
@@ -1756,16 +3103,21 @@ impl Shared {
             }
         }
 
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.processes.attached() + state.processes.unhooked() > 0 {
-            self.store.log(&format!(
-                "{why}: из списка работает {} приложений, из них мимо туннеля {}",
-                state.processes.attached() + state.processes.unhooked(),
-                state.processes.unhooked()
-            ));
+        let (running, unhooked) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (state.processes.attached() + state.processes.unhooked(), state.processes.unhooked())
+        };
+        if running > 0 {
+            self.say(why, "список: работает", || {
+                format!("{why}: из списка работает {running} приложений, из них мимо туннеля {unhooked}")
+            });
         }
     }
 }
+
+/// Причина пересмотров после правки списка (`Request::SetPolicy`). Строки
+/// таких пересмотров идут в журнал с ограничением частоты (`Shared::say`).
+const LIST_CHANGED: &str = "список изменён";
 
 /// Сколько соединений одного пользователя служба обслуживает одновременно.
 /// Окно держит одну подписку и изредка спрашивает ещё; лончер и консоль —
@@ -1798,8 +3150,44 @@ const MAX_WAITING: usize = 32;
 /// политика с конфигом VPN — это десятки килобайт по локальному каналу.
 const FIRST_REQUEST: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Сколько соединение может молчать между запросами. Свои клиенты задают
+/// один запрос на соединение и закрывают его, так что второй запрос либо
+/// приходит сразу, либо не приходит вовсе; без срока поток службы ждал бы
+/// молчащего клиента вечно.
+const NEXT_REQUEST: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Срок на запись ответа или события. Ответ ложится в буфер канала, и ждать
+/// записи приходится, только если клиент не читает: такой клиент поток
+/// службы держать не должен.
+const WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Срок на запись одного события подписчику — длиннее, чем ответа: живой,
+/// но медленный подписчик бывает. Консольный `watch` печатает события
+/// синхронно, и выделение текста в консоли (QuickEdit) останавливает его,
+/// пока человек не отпустит. Тех, кто не читает вовсе, выкидывает раньше
+/// переполнение очереди (`broadcast`); этот срок — для затихшего канала, по
+/// которому событий почти нет.
+const EVENT_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Сколько событий ждут подписчика, который не успевает их читать.
 const SUBSCRIBER_QUEUE: usize = 256;
+
+/// Сколько подписок на события держит один пользователь (повышенные —
+/// отдельно, как в `SeatKey`). Окно держит одну; запас — на окна в других
+/// сеансах того же пользователя и на подписку закрытого окна, которую служба
+/// ещё не заметила (заметит при следующем событии или проверке,
+/// `SUBSCRIBER_PROBE`). Меньше `PER_USER`: подписки не займут все места
+/// пользователя, и лончеру останется куда прийти.
+const SUBSCRIPTIONS_PER_USER: usize = 8;
+
+/// Всего подписок. Каждая сразу занимает очередь на `SUBSCRIBER_QUEUE`
+/// событий; как и `MAX_CLIENTS`, это запас от ошибки в счёте, а не рабочий
+/// предел.
+const MAX_SUBSCRIPTIONS: usize = 128;
+
+/// Об отказах в подписке — не чаще строки за этот срок; о промолчанных
+/// следующая строка говорит числом.
+const REFUSALS_SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Как часто подписка без событий проверяет, не закрыл ли окно свой конец.
 /// Без этого закрытое окно держало бы место своего пользователя до
@@ -1819,10 +3207,13 @@ struct Seats<R> {
     next: u64,
     users: HashMap<SeatKey, usize>,
     total: usize,
-    /// О вытеснениях и отказах — одна строка на волну, а не на каждое:
-    /// иначе тот же наплыв соединений раздувал бы журнал.
-    crowded: bool,
-    refusing: bool,
+    /// О вытеснениях и отказах — не чаще строки за `REFUSALS_SAID_EVERY`,
+    /// с числом промолчанных: иначе тот же наплыв соединений раздувал бы
+    /// журнал. Флаг «волны» тут не годился: её кончает любое принятое
+    /// соединение, и цикл «закрыл одно — открыл два» давал строку на
+    /// каждый оборот.
+    crowded: Hush,
+    refusing: Hush,
 }
 
 impl<R> Seats<R> {
@@ -1832,8 +3223,8 @@ impl<R> Seats<R> {
             next: 0,
             users: HashMap::new(),
             total: 0,
-            crowded: false,
-            refusing: false,
+            crowded: Hush::new(1, REFUSALS_SAID_EVERY),
+            refusing: Hush::new(1, REFUSALS_SAID_EVERY),
         }
     }
 
@@ -1881,6 +3272,99 @@ impl<R> Seats<R> {
 
 type SharedSeats = Arc<Mutex<Seats<Remote>>>;
 
+/// Одна подписка. `queue` — `None`, пока место занято, а очередь ещё не
+/// заведена: подписчику сперва отвечают «принято».
+struct Subscriber<R> {
+    id: u64,
+    key: SeatKey,
+    queue: Option<(SyncSender<Event>, R)>,
+}
+
+/// Подписки на события. `R` — чем прервать запись того, кто не читает (в
+/// службе — `stall::Remote`; в тестах — что угодно).
+///
+/// Запись живёт ровно столько, сколько поток подписки: её убирает страж
+/// `Subscription` на любом пути выхода, паника тоже. Раньше её убирала только
+/// рассылка, и на тихой машине клиент, который подписывался и сразу уходил,
+/// копил в службе очереди по ~18 КБ без предела.
+struct Subscribers<R> {
+    list: Vec<Subscriber<R>>,
+    next: u64,
+    /// Когда сказать в журнал об отказе: отказ вызывает и пользователь без
+    /// прав. Не чаще строки за `REFUSALS_SAID_EVERY`, с числом промолчанных.
+    refusals: Hush,
+}
+
+/// Отказ в подписке: `say` — сказать ли о нём в журнал, и если да, о скольких
+/// отказах промолчали с прошлой строки.
+#[derive(Debug, PartialEq)]
+struct Refused {
+    say: Option<usize>,
+}
+
+impl<R> Subscribers<R> {
+    fn new() -> Self {
+        Subscribers { list: Vec::new(), next: 0, refusals: Hush::new(1, REFUSALS_SAID_EVERY) }
+    }
+
+    /// Занять место подписки за пользователем `key` — номер подписки, или
+    /// отказ, если места его или общие кончились. `now` — для частоты строк
+    /// журнала об отказах.
+    fn join(&mut self, key: &SeatKey, now: Instant) -> Result<u64, Refused> {
+        let mine = self.list.iter().filter(|subscriber| subscriber.key == *key).count();
+        if mine >= SUBSCRIPTIONS_PER_USER || self.list.len() >= MAX_SUBSCRIPTIONS {
+            return Err(Refused { say: self.refusals.allow(now) });
+        }
+        let id = self.next;
+        self.next += 1;
+        self.list.push(Subscriber { id, key: key.clone(), queue: None });
+        Ok(id)
+    }
+
+    /// Очередь подписки заведена — с этого места ей идут события.
+    fn attach(&mut self, id: u64, tx: SyncSender<Event>, remote: R) {
+        if let Some(subscriber) = self.list.iter_mut().find(|subscriber| subscriber.id == id) {
+            subscriber.queue = Some((tx, remote));
+        }
+    }
+
+    fn leave(&mut self, id: u64) {
+        self.list.retain(|subscriber| subscriber.id != id);
+    }
+
+    /// Разослать событие. Выпадает тот, чья очередь полна: копить для него
+    /// события дальше значило бы растить память службы без предела. Чем
+    /// прервать запись выпавших — в ответе. Отправка в закрытую очередь
+    /// тоже не удаётся, и такая запись уходит сразу, не дожидаясь стража.
+    fn send(&mut self, event: &Event) -> Vec<R> {
+        let mut doomed = Vec::new();
+        self.list.retain_mut(|subscriber| {
+            let Some((tx, _)) = &subscriber.queue else { return true };
+            match tx.try_send(event.clone()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    if let Some((_, remote)) = subscriber.queue.take() {
+                        doomed.push(remote);
+                    }
+                    false
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        });
+        doomed
+    }
+}
+
+/// Занятое место подписки; запись уходит из `Subscribers`, когда поток
+/// подписки кончается — как угодно, паникой тоже.
+struct Subscription<'a, R>(&'a Mutex<Subscribers<R>>, u64);
+
+impl<R> Drop for Subscription<'_, R> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).leave(self.1);
+    }
+}
+
 /// Соединение среди ждущих первого запроса; уходит оттуда вместе с этим.
 struct Waiting(SharedSeats, u64);
 
@@ -1903,21 +3387,32 @@ fn serve(server: Server, first: Instance, shared: Arc<Shared>) {
     let mut next = Some(first);
     let seats: SharedSeats = Arc::new(Mutex::new(Seats::new()));
     loop {
-        let waiting = next.take().map(Instance::wait);
-        let connection = match waiting {
-            Some(Ok(c)) => c,
-            Some(Err(e)) => {
-                shared.store.log(&format!("канал: {e}"));
-                continue;
-            }
-            None => match server.accept() {
-                Ok(c) => c,
+        let instance = match next.take() {
+            Some(instance) => instance,
+            None => match server.create_instance() {
+                Ok(instance) => instance,
+                // Экземпляр не создался (нет памяти, ручек) — пауза, иначе
+                // поток крутился бы вхолостую.
                 Err(e) => {
-                    shared.store.log(&format!("канал: {e}"));
+                    shared.store.log_limited("канал", || format!("канал: {e}"));
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     continue;
                 }
             },
+        };
+        let connection = match instance.wait() {
+            Ok(Some(c)) => c,
+            // Клиент открыл канал и сразу закрыл (ERROR_NO_DATA) — штатно:
+            // ни строки, ни паузы, сразу следующий экземпляр.
+            Ok(None) => continue,
+            // Прочие ошибки ожидания у свежего экземпляра не бывают; на
+            // случай, если всё же повторяются, — короткая пауза от холостого
+            // круга и строка с ограниченной частотой.
+            Err(e) => {
+                shared.store.log_limited("канал", || format!("канал: {e}"));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
         };
         let shared = shared.clone();
         let seats = seats.clone();
@@ -1939,7 +3434,9 @@ fn client(mut connection: Connection, shared: Arc<Shared>, seats: SharedSeats) {
     let watch = match Watch::this_thread() {
         Ok(watch) => watch,
         Err(e) => {
-            shared.store.log(&format!("канал: не удалось поставить сторожа на соединение: {e}"));
+            shared
+                .store
+                .log_limited("канал", || format!("канал: не удалось поставить сторожа на соединение: {e}"));
             refuse_busy(&mut connection);
             return;
         }
@@ -1948,17 +3445,17 @@ fn client(mut connection: Connection, shared: Arc<Shared>, seats: SharedSeats) {
     let waiting = {
         let mut places = seats.lock().unwrap_or_else(|e| e.into_inner());
         let (id, evicted) = places.wait(watch.remote(), heard.clone());
-        match evicted {
-            Some(evicted) => {
-                evicted.hurry();
-                if !places.crowded {
-                    places.crowded = true;
-                    shared.store.log(&format!(
-                        "канал: первого запроса ждут {MAX_WAITING} соединений, самые старые больше не ждут"
-                    ));
-                }
-            }
-            None => places.crowded = false,
+        let say = evicted.map(|evicted| {
+            evicted.hurry();
+            places.crowded.allow(Instant::now())
+        });
+        drop(places);
+        // В журнал — уже без замка мест.
+        if let Some(Some(unsaid)) = say {
+            shared.store.log(&format!(
+                "канал: первого запроса ждут {MAX_WAITING} соединений, самые старые больше не ждут{}",
+                crate::store::unsaid_note(unsaid)
+            ));
         }
         Waiting(seats.clone(), id)
     };
@@ -1975,7 +3472,7 @@ fn client(mut connection: Connection, shared: Arc<Shared>, seats: SharedSeats) {
         // застрять в записи.
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return,
         Err(e) => {
-            let _ = connection.send(&Response::Error(format!("непонятный запрос: {e}")));
+            let _ = connection.send_within(&watch, WRITE_LIMIT, &Response::Error(format!("непонятный запрос: {e}")));
             return;
         }
     };
@@ -1988,38 +3485,46 @@ fn client(mut connection: Connection, shared: Arc<Shared>, seats: SharedSeats) {
     let seat = {
         let mut places = seats.lock().unwrap_or_else(|e| e.into_inner());
         if places.take(&key) {
-            places.refusing = false;
-            Some(Seat(seats.clone(), key))
+            Ok(Seat(seats.clone(), key.clone()))
         } else {
-            if !places.refusing {
-                places.refusing = true;
-                shared.store.log(&format!(
-                    "канал: у клиента {} {} открыто слишком много соединений, новые не принимаются, \
-                     пока не закроются старые",
-                    key.0.as_deref().unwrap_or("(не опознан)"),
-                    if key.1 { "с повышенными правами" } else { "без повышения" },
-                ));
-            }
-            None
+            Err(places.refusing.allow(Instant::now()))
         }
     };
-    let Some(_seat) = seat else {
-        refuse_busy(&mut connection);
-        return;
+    let seat = match seat {
+        Ok(seat) => seat,
+        Err(say) => {
+            // В журнал — уже без замка мест.
+            if let Some(unsaid) = say {
+                shared.store.log(&format!(
+                    "канал: у клиента {} {} открыто слишком много соединений, новые не принимаются, \
+                     пока не закроются старые{}",
+                    key.0.as_deref().unwrap_or("(не опознан)"),
+                    if key.1 { "с повышенными правами" } else { "без повышения" },
+                    crate::store::unsaid_note(unsaid),
+                ));
+            }
+            refuse_busy(&mut connection);
+            return;
+        }
     };
-    handle(connection, shared, &watch, first);
+    handle(connection, shared, &watch, first, &seat.1);
 }
 
-fn handle(mut connection: Connection, shared: Arc<Shared>, watch: &Watch, first: Request) {
+/// `key` — чьё соединение (место уже занято): по нему считаются подписки.
+fn handle(mut connection: Connection, shared: Arc<Shared>, watch: &Watch, first: Request, key: &SeatKey) {
     let mut first = Some(first);
     loop {
         let request = match first.take() {
             Some(request) => request,
-            None => match connection.receive::<Request>() {
+            // Следующий запрос — в срок: молчащий клиент поток не держит.
+            None => match watch.guard(Some(NEXT_REQUEST), || connection.receive::<Request>()) {
                 Ok(Some(request)) => request,
                 Ok(None) => return,
+                // Промолчал до срока: отвечать некому.
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return,
                 Err(e) => {
-                    let _ = connection.send(&Response::Error(format!("непонятный запрос: {e}")));
+                    let error = Response::Error(format!("непонятный запрос: {e}"));
+                    let _ = connection.send_within(watch, WRITE_LIMIT, &error);
                     return;
                 }
             },
@@ -2029,19 +3534,23 @@ fn handle(mut connection: Connection, shared: Arc<Shared>, watch: &Watch, first:
         // приложения от сети. Принимаются они только от процесса с
         // повышенными правами — или если администратор сам разрешил их
         // всем, положив файл в защищённый каталог данных.
+        //
+        // После отказа соединение закрывается: свои клиенты шлют такую
+        // команду одну на соединение, а сыпать отказами по одному и тому же
+        // соединению, не платя даже за новое, незачем давать никому.
         if request.privileged() && !connection.client_elevated() && !shared.store.diagnostics_open() {
-            let mut what = format!("{request:?}");
-            what.truncate(what.char_indices().nth(60).map(|(at, _)| at).unwrap_or(what.len()));
-            shared.store.log(&format!("отказано без прав администратора: {what}"));
+            shared.store.log_limited("отказ без прав", || {
+                let mut what = format!("{request:?}");
+                what.truncate(what.char_indices().nth(60).map(|(at, _)| at).unwrap_or(what.len()));
+                format!("отказано без прав администратора: {what}")
+            });
             let refusal = Response::Error(
                 "эта команда принимается только от администратора — запусти её из окна \
                  с повышенными правами"
                     .to_owned(),
             );
-            if connection.send(&refusal).is_err() {
-                return;
-            }
-            continue;
+            let _ = connection.send_within(watch, WRITE_LIMIT, &refusal);
+            return;
         }
 
         let response = match request {
@@ -2059,19 +3568,22 @@ fn handle(mut connection: Connection, shared: Arc<Shared>, watch: &Watch, first:
                     shared.store.save(&policy).map_err(|e| format!("не удалось сохранить политику: {e}"))
                 }) {
                     Ok(()) => {
-                        shared.store.log(&format!("политика обновлена: правил {}", policy.rules.len()));
+                        // Список правит любой вошедший, и сколько угодно раз.
+                        let count = policy.rules.len();
+                        // Как и строки пересмотров ниже (`Shared::say`).
+                        shared.store.log_limited("политика", || format!("политика обновлена: правил {count}"));
                         shared.state.lock().unwrap_or_else(|e| e.into_inner()).policy = policy.clone();
                         // Приложение могли добавить в список уже запущенным —
                         // события о его старте не будет, а знать о нём надо.
-                        shared.rescan("список изменён");
+                        shared.rescan(LIST_CHANGED);
                         // И запреты должны знать о новом списке: добавили
                         // приложение при упавшем туннеле — запрет на него.
-                        shared.refresh_killswitch();
+                        shared.refresh_killswitch_for(LIST_CHANGED);
                         // Запреты на время простоя службы — тоже по списку:
                         // новому приложению поставить, убранному снять.
-                        Shared::refresh_standing(&shared, "список изменён");
+                        Shared::refresh_standing(&shared, LIST_CHANGED);
                         // А путь B поднимается и гаснет ровно по этому списку.
-                        Shared::refresh_engine(&shared, "список изменён");
+                        Shared::refresh_engine(&shared, LIST_CHANGED);
                         // Свои подключения держатся, пока есть для кого, — и
                         // перехват должен знать, кого в какое вести.
                         shared.vpn.set_policy(&policy);
@@ -2087,7 +3599,7 @@ fn handle(mut connection: Connection, shared: Arc<Shared>, watch: &Watch, first:
                 }
             }
             Request::Subscribe => {
-                subscribe(connection, &shared, watch);
+                subscribe(connection, &shared, watch, key);
                 return;
             }
             // Текст конфига дальше этой строки не идёт: ни в журнал, ни в
@@ -2104,7 +3616,7 @@ fn handle(mut connection: Connection, shared: Arc<Shared>, watch: &Watch, first:
             ) {
                 Ok(()) => Response::Ok,
                 Err(e) => {
-                    shared.store.log(&format!("своё подключение: конфиг не принят — {e}"));
+                    shared.store.log_limited("конфиг", || format!("своё подключение: конфиг не принят — {e}"));
                     Response::Error(e)
                 }
             },
@@ -2149,7 +3661,7 @@ fn handle(mut connection: Connection, shared: Arc<Shared>, watch: &Watch, first:
             // Код дальше этой строки не идёт — ни в журнал, ни в ответ.
             Request::ConnectVpn { name, code } => match shared.vpn.connect(&name, &code.0) {
                 Ok(()) => {
-                    shared.store.log(&format!("подключение «{name}»: получен одноразовый код"));
+                    shared.store.log_limited("код", || format!("подключение «{name}»: получен одноразовый код"));
                     Response::Ok
                 }
                 Err(e) => Response::Error(e),
@@ -2258,7 +3770,7 @@ fn handle(mut connection: Connection, shared: Arc<Shared>, watch: &Watch, first:
                 }
             }
         };
-        if connection.send(&response).is_err() {
+        if connection.send_within(watch, WRITE_LIMIT, &response).is_err() {
             return;
         }
     }
@@ -2283,7 +3795,7 @@ fn admit_policy(connection: &Connection, shared: &Shared, policy: &Policy) -> Re
     }
     let sid = client.and_then(|client| client.sid);
     crate::rights::admit(policy, &current, &crate::rights::Places::current(), sid.as_deref()).map_err(|e| {
-        shared.store.log(&format!("политика не принята: {e}"));
+        shared.store.log_limited("политика не принята", || format!("политика не принята: {e}"));
         e
     })
 }
@@ -2292,10 +3804,46 @@ fn admit_policy(connection: &Connection, shared: &Shared, policy: &Policy) -> Re
 /// события; отписка — клиент закрыл канал, и следующая запись не удастся.
 /// Без событий поток изредка смотрит, жив ли канал (`SUBSCRIBER_PROBE`).
 ///
-/// Записи — под сторожем: подписчика, который не читает, `broadcast`
-/// выкидывает и просит сторожа прервать запись, на которой поток завис.
-fn subscribe(mut connection: Connection, shared: &Shared, watch: &Watch) {
-    if watch.guard(None, || connection.send(&Response::Ok)).is_err() {
+/// Записи — под сторожем: ответ не дольше `WRITE_LIMIT`, событие — не дольше
+/// `EVENT_WRITE_LIMIT`, а подписчика,
+/// который не читает, `broadcast` выкидывает и просит сторожа прервать
+/// запись, на которой поток завис.
+///
+/// Место подписки занимается до ответа «принято»: сверх предела
+/// (`SUBSCRIPTIONS_PER_USER`, `MAX_SUBSCRIPTIONS`) клиент получает отказ, и
+/// очередь под него не заводится вовсе.
+fn subscribe(mut connection: Connection, shared: &Shared, watch: &Watch, key: &SeatKey) {
+    let joined = shared.subscribers.lock().unwrap_or_else(|e| e.into_inner()).join(key, Instant::now());
+    let id = match joined {
+        Ok(id) => id,
+        Err(Refused { say }) => {
+            // В журнал — уже без замка подписок.
+            if let Some(unsaid) = say {
+                let more = if unsaid > 0 {
+                    format!(" (и ещё {unsaid} таких отказов с прошлой записи)")
+                } else {
+                    String::new()
+                };
+                shared.store.log(&format!(
+                    "канал: у клиента {} {} или у всех вместе слишком много подписок на события, \
+                     новые не принимаются, пока не закроются старые{more}",
+                    key.0.as_deref().unwrap_or("(не опознан)"),
+                    if key.1 { "с повышенными правами" } else { "без повышения" },
+                ));
+            }
+            let busy = Response::Error(
+                "служба занята: открыто слишком много подписок на события. Закрой лишние окна \
+                 и попробуй ещё раз"
+                    .to_owned(),
+            );
+            let _ = connection.send_within(watch, WRITE_LIMIT, &busy);
+            return;
+        }
+    };
+    // С этого места запись подписки уходит вместе с потоком, каким бы путём
+    // он ни кончился.
+    let _subscription = Subscription(&shared.subscribers, id);
+    if connection.send_within(watch, WRITE_LIMIT, &Response::Ok).is_err() {
         return;
     }
     // Первыми событиями — текущее состояние, чтобы подписчик начал не
@@ -2322,18 +3870,22 @@ fn subscribe(mut connection: Connection, shared: &Shared, watch: &Watch) {
         }
         (tx, rx)
     };
-    shared.subscribers.lock().unwrap_or_else(|e| e.into_inner()).push((tx, watch.remote()));
+    shared.subscribers.lock().unwrap_or_else(|e| e.into_inner()).attach(id, tx, watch.remote());
 
     loop {
         match rx.recv_timeout(SUBSCRIBER_PROBE) {
             Ok(event) => {
-                if watch.guard(None, || connection.send(&event)).is_err() {
+                // Срок записи — свой у каждого события. Окно читает
+                // подписку отдельным потоком и сразу; запись, которая ждёт
+                // дольше `EVENT_WRITE_LIMIT`, — признак подписчика, который
+                // не читает вовсе, даже если событий мало и очередь не
+                // переполнится.
+                if connection.send_within(watch, EVENT_WRITE_LIMIT, &event).is_err() {
                     return;
                 }
             }
-            // Окно ушло молча — место его пользователя освобождается сейчас,
-            // а не при следующем событии. Его отправитель выпадет из
-            // `subscribers` при следующей рассылке.
+            // Окно ушло молча — место его пользователя и его подписка
+            // освобождаются сейчас, а не при следующем событии.
             Err(RecvTimeoutError::Timeout) => {
                 if connection.peer_gone() {
                     return;
@@ -2348,8 +3900,69 @@ fn subscribe(mut connection: Connection, shared: &Shared, watch: &Watch) {
 mod tests {
     use super::*;
 
+    /// Живой сеанс движка фильтрации не закрывается из-за одного
+    /// непонятного отказа, а потерянный меняется сразу.
+    #[test]
+    fn the_filtering_session_is_dropped_only_when_surely_gone() {
+        let mut doubt = None;
+        assert_eq!(judge_guard(&mut doubt, wfp::Health::Alive), (false, None));
+        assert_eq!(judge_guard(&mut doubt, wfp::Health::Gone(1722)), (true, None));
+
+        // Непонятный отказ: первый — только строка журнала, второй подряд — замена.
+        let (replace, note) = judge_guard(&mut doubt, wfp::Health::Unsure(1460));
+        assert!(!replace && note.is_some());
+        assert_eq!(judge_guard(&mut doubt, wfp::Health::Unsure(1460)), (true, None));
+        guard_replaced(&mut doubt);
+        // Новый сеанс отвечает так же — код не о потере сеанса: больше не менять,
+        // сказать один раз.
+        let (replace, note) = judge_guard(&mut doubt, wfp::Health::Unsure(1460));
+        assert!(!replace && note.is_some());
+        for _ in 0..5 {
+            assert_eq!(judge_guard(&mut doubt, wfp::Health::Unsure(1460)), (false, None));
+        }
+
+        // Ответ между отказами обнуляет счёт.
+        let mut doubt = None;
+        judge_guard(&mut doubt, wfp::Health::Unsure(5));
+        assert_eq!(judge_guard(&mut doubt, wfp::Health::Alive), (false, None));
+        assert!(!judge_guard(&mut doubt, wfp::Health::Unsure(5)).0);
+        // Другой код — счёт заново.
+        assert!(!judge_guard(&mut doubt, wfp::Health::Unsure(6)).0);
+        assert!(judge_guard(&mut doubt, wfp::Health::Unsure(6)).0);
+    }
+
+    /// Просьбы к потоку пересмотра складываются: записи — «хоть одна
+    /// просила», причина пересмотра — последняя.
+    #[test]
+    fn standing_chores_pile_up_instead_of_multiplying() {
+        let mut pending = Chores::default();
+        assert!(pending.is_empty());
+        pending.add(Chores { learned: true, review: Some("первая"), ..Chores::default() });
+        pending.add(Chores { alone: true, ..Chores::default() });
+        pending.add(Chores { review: Some("вторая"), ..Chores::default() });
+        assert_eq!(pending, Chores { alone: true, learned: true, review: Some("вторая") });
+        assert!(!pending.is_empty());
+        assert!(std::mem::take(&mut pending).review.is_some());
+        assert!(pending.is_empty());
+    }
+
     fn user(sid: &str, elevated: bool) -> SeatKey {
         (Some(sid.to_owned()), elevated)
+    }
+
+    #[test]
+    fn a_network_path_is_named_once_while_it_stays_in_the_list() {
+        let mut seen = HashSet::new();
+        let a = PathBuf::from(r"\\server\share\a.exe");
+        let b = PathBuf::from(r"\\server\share\b.exe");
+        assert_eq!(not_yet_noted(&mut seen, std::slice::from_ref(&a)).len(), 1);
+        // Тот же путь в другом регистре — тот же путь; повторного слова нет.
+        assert!(not_yet_noted(&mut seen, &[PathBuf::from(r"\\SERVER\share\A.EXE")]).is_empty());
+        assert_eq!(not_yet_noted(&mut seen, &[a.clone(), b.clone()]), vec![b.display().to_string()]);
+        // Убрали из списка — забыли; вернули — назван снова.
+        assert!(not_yet_noted(&mut seen, std::slice::from_ref(&b)).is_empty());
+        assert_eq!(seen.len(), 1);
+        assert_eq!(not_yet_noted(&mut seen, &[a.clone(), b]), vec![a.display().to_string()]);
     }
 
     #[test]
@@ -2436,5 +4049,265 @@ mod tests {
             seats.wait(n, Arc::new(AtomicBool::new(true)));
         }
         assert_eq!(seats.wait(MAX_WAITING, Arc::new(AtomicBool::new(true))).1, Some(0));
+    }
+
+    #[test]
+    fn a_subscription_leaves_with_its_thread_on_any_path() {
+        let subscribers = Mutex::new(Subscribers::<usize>::new());
+        let alice = user("S-1-5-21-1", false);
+        // Подписался и ушёл, не дождавшись ни одного события: раньше запись
+        // оставалась до следующей рассылки.
+        for _ in 0..SUBSCRIPTIONS_PER_USER * 4 {
+            let id = subscribers.lock().unwrap().join(&alice, Instant::now()).unwrap();
+            let _subscription = Subscription(&subscribers, id);
+            let (tx, _rx) = sync_channel(SUBSCRIBER_QUEUE);
+            subscribers.lock().unwrap().attach(id, tx, id as usize);
+        }
+        assert!(subscribers.lock().unwrap().list.is_empty());
+        // Ушёл до того, как завёл очередь (не прочитал «принято»).
+        {
+            let id = subscribers.lock().unwrap().join(&alice, Instant::now()).unwrap();
+            let _subscription = Subscription(&subscribers, id);
+        }
+        assert!(subscribers.lock().unwrap().list.is_empty());
+        // Поток подписки упал.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let id = subscribers.lock().unwrap().join(&alice, Instant::now()).unwrap();
+            let _subscription = Subscription(&subscribers, id);
+            panic!("поток подписки упал");
+        }));
+        assert!(caught.is_err());
+        assert!(subscribers.lock().unwrap_or_else(|e| e.into_inner()).list.is_empty());
+    }
+
+    #[test]
+    fn subscriptions_are_limited_per_user_and_in_total() {
+        // Подписки не займут все места пользователя: лончеру что-то остаётся.
+        const { assert!(SUBSCRIPTIONS_PER_USER < PER_USER) };
+        let now = Instant::now();
+        let mut subscribers = Subscribers::<usize>::new();
+        let alice = user("S-1-5-21-1", false);
+        let ids: Vec<u64> =
+            (0..SUBSCRIPTIONS_PER_USER).map(|_| subscribers.join(&alice, now).unwrap()).collect();
+        // Сверх предела — отказ.
+        assert!(subscribers.join(&alice, now).is_err());
+        // Повышенные того же пользователя и другие пользователи — отдельно.
+        assert!(subscribers.join(&user("S-1-5-21-1", true), now).is_ok());
+        assert!(subscribers.join(&user("S-1-5-21-2", false), now).is_ok());
+        // Ушла одна подписка — место снова есть.
+        subscribers.leave(ids[0]);
+        assert!(subscribers.join(&alice, now).is_ok());
+        assert!(subscribers.join(&alice, now).is_err());
+
+        // Общий предел: много пользователей по одной подписке.
+        let mut subscribers = Subscribers::<usize>::new();
+        for n in 0..MAX_SUBSCRIPTIONS {
+            subscribers.join(&user(&format!("S-1-5-21-{n}"), false), now).unwrap();
+        }
+        assert!(subscribers.join(&user("S-1-5-21-new", false), now).is_err());
+    }
+
+    #[test]
+    fn refusals_reach_the_log_at_most_once_a_minute() {
+        let start = Instant::now();
+        let mut subscribers = Subscribers::<usize>::new();
+        let alice = user("S-1-5-21-1", false);
+        let ids: Vec<u64> =
+            (0..SUBSCRIPTIONS_PER_USER).map(|_| subscribers.join(&alice, start).unwrap()).collect();
+        // Первый отказ — в журнал сразу.
+        assert_eq!(subscribers.join(&alice, start), Err(Refused { say: Some(0) }));
+        // Цикл «закрыл одну — открыл две» новой строки не даёт: принятая
+        // подписка счёт не сбрасывает.
+        let mut held = ids[0];
+        for _ in 0..5 {
+            subscribers.leave(held);
+            held = subscribers.join(&alice, start).unwrap();
+            assert_eq!(subscribers.join(&alice, start), Err(Refused { say: None }));
+        }
+        // Срок прошёл — строка, и в ней число промолчанных.
+        let later = start + REFUSALS_SAID_EVERY;
+        assert_eq!(subscribers.join(&alice, later), Err(Refused { say: Some(5) }));
+        assert_eq!(subscribers.join(&alice, later), Err(Refused { say: None }));
+        let much_later = later + REFUSALS_SAID_EVERY;
+        assert_eq!(subscribers.join(&alice, much_later), Err(Refused { say: Some(1) }));
+    }
+
+    #[test]
+    fn a_subscriber_that_does_not_read_drops_out() {
+        let mut subscribers = Subscribers::<usize>::new();
+        let alice = user("S-1-5-21-1", false);
+        let reading = subscribers.join(&alice, Instant::now()).unwrap();
+        let stuck = subscribers.join(&alice, Instant::now()).unwrap();
+        let waiting = subscribers.join(&alice, Instant::now()).unwrap();
+        let (tx, rx) = sync_channel(4);
+        subscribers.attach(reading, tx, 1);
+        let (tx, _stuck_rx) = sync_channel(1);
+        subscribers.attach(stuck, tx, 2);
+        // У `waiting` очереди ещё нет: события мимо него, но он не выпадает.
+        let event = Event::ProcessGone { pid: 7 };
+        assert!(subscribers.send(&event).is_empty());
+        // Очередь `stuck` полна — он выпадает, и его запись надо прервать.
+        assert_eq!(subscribers.send(&event), vec![2]);
+        let left: Vec<u64> = subscribers.list.iter().map(|subscriber| subscriber.id).collect();
+        assert_eq!(left, vec![reading, waiting]);
+        assert_eq!(rx.try_iter().count(), 2);
+        // Закрытая очередь уходит сразу, прерывать там нечего.
+        drop(rx);
+        assert!(subscribers.send(&event).is_empty());
+        let left: Vec<u64> = subscribers.list.iter().map(|subscriber| subscriber.id).collect();
+        assert_eq!(left, vec![waiting]);
+    }
+
+    /// Первая поломка перехвата — подъём сразу; поломки подряд — с растущей
+    /// паузой; движок, проживший спокойно, начинает счёт заново.
+    #[test]
+    fn a_broken_engine_is_restarted_at_once_then_ever_slower() {
+        use std::time::Duration;
+        let mut streak = 0;
+        let mut pauses = Vec::new();
+        for since in [None, Some(Duration::from_secs(1)), Some(Duration::from_secs(5)),
+            Some(Duration::from_secs(20)), Some(Duration::from_secs(40)), Some(Duration::from_secs(70))]
+        {
+            streak = restart_streak(streak, since);
+            pauses.push(restart_pause(streak).as_secs());
+        }
+        assert_eq!(pauses, vec![0, 2, 10, 30, 60, 60]);
+        // Спокойно прожил дольше `RESTART_CALM` — снова «впервые», сразу.
+        streak = restart_streak(streak, Some(RESTART_CALM));
+        assert_eq!((streak, restart_pause(streak)), (1, Duration::ZERO));
+        assert_eq!(restart_streak(u32::MAX, Some(Duration::ZERO)), u32::MAX);
+    }
+
+    /// Сломанный движок заменён правкой списка, и новый тут же встал: до и
+    /// после простоя нет, но запреты простоя за вызов ставились — их надо
+    /// снять. Ничего не менялось и простоя нет — пересматривать незачем.
+    #[test]
+    fn an_outage_that_came_and_went_within_one_refresh_is_reviewed() {
+        assert!(outage_review_needed(false, true, false), "простой побывал и кончился");
+        assert!(outage_review_needed(true, false, false), "простой кончился");
+        assert!(outage_review_needed(false, false, true), "простой длится");
+        assert!(outage_review_needed(true, true, true));
+        assert!(!outage_review_needed(false, false, false));
+    }
+
+    /// Движок ломается, пока служба снимает простой за ним: доклад о
+    /// поломке (флаг, затем отметка) может прийти до снятия, между снятием
+    /// и перепроверкой или после неё — отметка в итоге поднята всегда.
+    /// Движок цел — отметка снята.
+    #[test]
+    fn clearing_the_outage_never_overwrites_a_breakdown_report() {
+        use std::cell::Cell;
+        // Доклад: флаг поломки, затем отметка (как `broke` + `watch_breakdown`).
+        let report = |broken: &Cell<bool>, outage: &Cell<bool>| {
+            broken.set(true);
+            outage.set(true);
+        };
+        // Где именно приходит доклад: 0 — до снятия, 1 — между снятием и
+        // перепроверкой (в `place`), 2 — после всего.
+        for at in 0..3 {
+            let (broken, outage) = (Cell::new(false), Cell::new(false));
+            if at == 0 {
+                report(&broken, &outage);
+            }
+            let before = outage.get();
+            let moved = outage_cleared_behind(
+                |on| outage.replace(on) != on,
+                || {
+                    if at == 1 {
+                        report(&broken, &outage);
+                    }
+                },
+                || broken.get(),
+            );
+            if at == 2 {
+                report(&broken, &outage);
+            }
+            assert!(outage.get(), "доклад на шаге {at} затёрт");
+            // Запреты после вызова пересматриваются (а после шага 2 их
+            // ставит сам доклад).
+            assert!(outage_review_needed(before, moved, outage.get()), "шаг {at}");
+        }
+        // Доклад пришёл между флагом и отметкой: флаг виден перепроверке,
+        // отметка колбэка ложится поверх — всё равно поднята.
+        let (broken, outage) = (Cell::new(true), Cell::new(false));
+        outage_cleared_behind(|on| outage.replace(on) != on, || {}, || broken.get());
+        outage.set(true);
+        assert!(outage.get());
+
+        let outage = Cell::new(true);
+        assert!(outage_cleared_behind(|on| outage.replace(on) != on, || {}, || false));
+        assert!(!outage.get(), "движок цел — простоя нет");
+        assert!(!outage_cleared_behind(|on| outage.replace(on) != on, || {}, || false));
+    }
+
+    /// Путь B сломан при живом туннеле — сеть закрыта его целям с галочкой
+    /// «блокировать» и программам, виденным под ними; путь A, правила
+    /// «напрямую» и «без VPN можно напрямую» не трогаются. Туннеля нет —
+    /// как всегда, плюс то же для пути B.
+    #[test]
+    fn a_broken_path_b_closes_the_network_to_its_apps_even_with_the_tunnel_up() {
+        use vpnsplit_core::{AppRule, AppTarget, Routing, TunnelInfo};
+        let exe = |path: &str| AppTarget::Executable(PathBuf::from(path));
+        let family = AppRule::tunnel_family(exe(r"C:\Apps\launcher.exe"));
+        let mut open = AppRule::tunnel_family(exe(r"C:\Apps\open.exe"));
+        open.block_outside = false;
+        let hooked = AppRule::tunnel(exe(r"C:\Apps\hooked.exe"));
+        let mut direct = AppRule::tunnel_family(exe(r"C:\Apps\direct.exe"));
+        direct.routing = Routing::Direct;
+        let policy = Policy {
+            rules: vec![family.clone(), open.clone(), hooked, direct],
+            ..Policy::default()
+        };
+        let mut learned = crate::store::Learned::default();
+        let image = |path: &str| (path.to_lowercase(), crate::store::LearnedImage::new(PathBuf::from(path), 1));
+        learned.entry(family.target.key()).or_default().extend([
+            image(r"C:\Apps\game.exe"),
+            // Та же программа, что и цель правила, — один запрет, не два.
+            image(r"c:\apps\LAUNCHER.exe"),
+        ]);
+        learned.entry(open.target.key()).or_default().extend([image(r"C:\Apps\open-child.exe")]);
+        let up = TunnelState::Up(TunnelInfo {
+            index: 8,
+            name: "tap".to_owned(),
+            ipv4: None,
+            captures_all: false,
+            dns: Vec::new(),
+        });
+        let names = |apps: Vec<PathBuf>| {
+            let mut names: Vec<String> = apps.iter().map(|app| app.display().to_string()).collect();
+            names.sort();
+            names
+        };
+
+        let state = State { policy: policy.clone(), tunnel: up, processes: Table::default() };
+        let (closure, apps) = closed_to(&state, false, &learned);
+        assert_eq!(closure, None);
+        let (closure, apps_out) = closed_to(&state, true, &learned);
+        assert_eq!(closure, Some(Closure::Outage));
+        assert_eq!(names(apps_out), vec![r"C:\Apps\game.exe", r"C:\Apps\launcher.exe"]);
+        // Без поломки список тот же, что при упавшем туннеле, — но закрывать
+        // его некому, раз туннель есть.
+        assert_eq!(names(apps), vec![r"C:\Apps\hooked.exe", r"C:\Apps\launcher.exe"]);
+
+        let state = State { policy, tunnel: TunnelState::Down, processes: Table::default() };
+        let (closure, apps) = closed_to(&state, false, &learned);
+        assert_eq!(closure, Some(Closure::TunnelDown));
+        assert_eq!(names(apps), vec![r"C:\Apps\hooked.exe", r"C:\Apps\launcher.exe"]);
+        let (closure, apps) = closed_to(&state, true, &learned);
+        assert_eq!(closure, Some(Closure::TunnelDown));
+        assert_eq!(
+            names(apps),
+            vec![r"C:\Apps\game.exe", r"C:\Apps\hooked.exe", r"C:\Apps\launcher.exe"]
+        );
+    }
+
+    #[test]
+    fn the_window_is_told_how_long_ago_the_engine_was_restarted() {
+        use std::time::Duration;
+        let fresh = restarted_text(1, Duration::from_secs(20), "pathb-dns: паника");
+        assert!(fresh.contains("меньше минуты назад"), "{fresh}");
+        assert!(fresh.contains("pathb-dns: паника"), "{fresh}");
+        let older = restarted_text(3, Duration::from_secs(5 * 60 + 59), "x");
+        assert!(older.contains("5 мин назад") && older.contains("раз: 3"), "{older}");
     }
 }

@@ -126,17 +126,20 @@ impl Table {
     }
 
     /// Кого мы сейчас считаем запущенным: номер процесса и путь к образу.
-    pub fn tracked(&self) -> Vec<(u32, PathBuf)> {
+    /// Кого мы сейчас считаем запущенным: номер, путь к образу и время
+    /// создания, если оно известно.
+    pub fn tracked(&self) -> Vec<(u32, PathBuf, Option<u64>)> {
         self.running
             .iter()
-            .map(|(pid, running)| (*pid, running.image.clone()))
+            .map(|(pid, running)| (*pid, running.image.clone(), running.created))
             .collect()
     }
 
-    pub fn forget(&mut self, pids: &[u32]) {
-        for pid in pids {
-            self.running.remove(pid);
-        }
+    /// Снимает записи о процессах (номер и время создания). Запись, которая
+    /// за это время сменилась — номер достался другому процессу, — не
+    /// трогается. Возвращает, с каких номеров записи сняты.
+    pub fn forget(&mut self, gone: &[(u32, Option<u64>)]) -> Vec<u32> {
+        gone.iter().filter_map(|(pid, created)| self.remove_if_created(*pid, *created).map(|_| *pid)).collect()
     }
 
     /// Ждут ли сейчас хуков процесса с этим номером.
@@ -158,26 +161,51 @@ impl Table {
     }
 }
 
-/// Кого из отслеживаемых пора забыть.
+/// Кого из отслеживаемых пора забыть: номер и записанное время создания.
 ///
 /// Свежий обход (`alive`) — главный источник правды, но он идёт не мгновенно,
 /// и процесс, запущенный прямо во время обхода, в него не попадёт. Поэтому
 /// запись выбрасывается, только если её правила больше нет или если процесс
-/// действительно кончился; `lives` отвечает на второй вопрос и в тестах
-/// подменяется.
+/// действительно кончился; `lives` (номер и записанное время создания)
+/// отвечает на второй вопрос и в тестах подменяется.
 pub fn stale(
-    tracked: &[(u32, PathBuf)],
+    tracked: &[(u32, PathBuf, Option<u64>)],
     alive: &[u32],
     policy: &vpnsplit_core::Policy,
-    lives: impl Fn(u32) -> bool,
-) -> Vec<u32> {
+    lives: impl Fn(u32, Option<u64>) -> bool,
+) -> Vec<(u32, Option<u64>)> {
     tracked
         .iter()
-        .filter(|(pid, image)| {
-            !alive.contains(pid) && (policy.hook_rule_for_image(image).is_none() || !lives(*pid))
+        .filter(|(pid, image, created)| {
+            !alive.contains(pid) && (policy.hook_rule_for_image(image).is_none() || !lives(*pid, *created))
         })
-        .map(|(pid, _)| *pid)
+        .map(|(pid, _, created)| (*pid, *created))
         .collect()
+}
+
+/// Жив ли записанный процесс: номер есть в системе (`exists`), и время
+/// создания у нынешнего хозяина номера то же, что записано. Номера Windows
+/// раздаёт заново за секунды, и без сверки времени запись о процессе, чьё
+/// событие о завершении потерялось, жила бы, пока номер у кого-то есть, —
+/// «призрак» в окне и в счёте приложений. Если времени не узнать (с одной
+/// стороны или с другой), верим номеру: нет прав открыть процесс — ещё не
+/// значит, что он умер.
+pub fn still_running(recorded: Option<u64>, exists: bool, now: Option<u64>) -> bool {
+    exists && !matches!((recorded, now), (Some(recorded), Some(now)) if recorded != now)
+}
+
+/// Жив ли записанный процесс — по ответу самого процесса и по снимку
+/// процессов системы. `now` — время создания работающего процесса с этим
+/// номером (`proc::running_since`), `None` — не ответил: умер, стал
+/// «зомби» (вышел, а ручку держит родитель) или открыть его нет прав.
+/// `listed` — номер есть в снимке (`proc::list`). Зомби в снимок не
+/// попадают, а процесс, который нам не открыть, — попадает: такой
+/// считается живым, пока он в снимке. «Нет прав открыть» — ещё не «умер».
+pub fn lives_by(recorded: Option<u64>, now: Option<u64>, listed: bool) -> bool {
+    match now {
+        Some(_) => still_running(recorded, true, now),
+        None => listed,
+    }
 }
 
 /// Поставила ли загруженная в процессе hook.dll свои хуки.
@@ -447,24 +475,51 @@ mod tests {
 
     #[test]
     fn removing_a_rule_drops_its_processes() {
-        let tracked = vec![(1, PathBuf::from(r"C:\a.exe")), (2, PathBuf::from(r"C:\b.exe"))];
+        let tracked = vec![(1, PathBuf::from(r"C:\a.exe"), None), (2, PathBuf::from(r"C:\b.exe"), Some(5))];
         let policy = policy_for(&[r"C:\a.exe"]);
         // Оба процесса живы, обход их не застал — но правила для b.exe больше нет.
-        assert_eq!(stale(&tracked, &[], &policy, |_| true), vec![2]);
+        assert_eq!(stale(&tracked, &[], &policy, |_, _| true), vec![(2, Some(5))]);
     }
 
     #[test]
     fn a_process_that_ended_is_forgotten() {
-        let tracked = vec![(1, PathBuf::from(r"C:\a.exe")), (2, PathBuf::from(r"C:\a.exe"))];
+        let tracked = vec![(1, PathBuf::from(r"C:\a.exe"), None), (2, PathBuf::from(r"C:\a.exe"), None)];
         let policy = policy_for(&[r"C:\a.exe"]);
-        assert_eq!(stale(&tracked, &[], &policy, |pid| pid == 1), vec![2]);
+        assert_eq!(stale(&tracked, &[], &policy, |pid, _| pid == 1), vec![(2, None)]);
     }
 
     #[test]
     fn a_process_seen_by_the_scan_stays_whatever_else_says() {
-        let tracked = vec![(7, PathBuf::from(r"C:\a.exe"))];
+        let tracked = vec![(7, PathBuf::from(r"C:\a.exe"), None)];
         let policy = policy_for(&[r"C:\a.exe"]);
-        assert!(stale(&tracked, &[7], &policy, |_| false).is_empty());
+        assert!(stale(&tracked, &[7], &policy, |_, _| false).is_empty());
+    }
+
+    /// Номер у другого процесса — запись о мёртвом, даже если номер жив.
+    #[test]
+    fn a_reused_number_is_not_a_running_process() {
+        assert!(still_running(Some(1), true, Some(1)));
+        assert!(!still_running(Some(1), true, Some(2)), "номер достался другому процессу");
+        assert!(!still_running(Some(1), false, None));
+        // Времени не узнать — верим номеру.
+        assert!(still_running(None, true, Some(2)));
+        assert!(still_running(Some(1), true, None));
+    }
+
+    /// Процесс, который не открыть, но который есть в снимке, — жив;
+    /// не ответивший и пропавший из снимка — умер.
+    #[test]
+    fn a_process_we_cannot_open_is_not_dead() {
+        // Ответил сам — решает время создания, снимок не нужен.
+        assert!(lives_by(Some(1), Some(1), false));
+        assert!(!lives_by(Some(1), Some(2), true), "номер достался другому процессу");
+        assert!(lives_by(None, Some(2), false));
+        // Не ответил: нет прав (в снимке есть) — неизвестно, оставить.
+        assert!(lives_by(Some(1), None, true));
+        assert!(lives_by(None, None, true));
+        // Не ответил и в снимке нет — умер (или зомби).
+        assert!(!lives_by(Some(1), None, false));
+        assert!(!lives_by(None, None, false));
     }
 
     #[test]
@@ -472,7 +527,9 @@ mod tests {
         let mut table = Table::default();
         table.insert(1, running(r"C:\a.exe", true));
         table.insert(2, running(r"C:\b.exe", true));
-        table.forget(&[2]);
+        assert_eq!(table.forget(&[(2, None)]), vec![2]);
+        // Запись сменилась (другое время создания) — не трогается.
+        assert!(table.forget(&[(1, Some(9))]).is_empty());
         assert!(table.contains(1));
         assert!(!table.contains(2));
     }

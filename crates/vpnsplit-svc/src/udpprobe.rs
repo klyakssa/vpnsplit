@@ -35,6 +35,26 @@ const PACKET_MICROS: f64 = 33.0;
 
 const DETAILED: usize = 14;
 
+/// Сколько записей держать в каждой карте замера. На машине, где кто-то
+/// рассылает UDP по тысячам адресов (торрент, сканер), карты за минуту
+/// разрослись бы до сотен тысяч записей в памяти службы; для ответа на
+/// вопрос замера хватает и меньшего.
+const MAP_LIMIT: usize = 20_000;
+
+/// Запомнить первое значение по ключу, пока в карте есть место.
+fn note_first<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, V>, key: K, value: V) {
+    if map.len() < MAP_LIMIT || map.contains_key(&key) {
+        map.entry(key).or_insert(value);
+    }
+}
+
+/// Прибавить к счёту по ключу, пока в карте есть место.
+fn count<K: std::hash::Hash + Eq>(map: &mut HashMap<K, usize>, key: K) {
+    if map.len() < MAP_LIMIT || map.contains_key(&key) {
+        *map.entry(key).or_default() += 1;
+    }
+}
+
 /// Поток UDP, каким он виден на всех трёх слоях: местный порт и собеседник.
 type Flow = (u16, Ipv4Addr, u16);
 
@@ -92,11 +112,9 @@ pub fn run(store: &Store, seconds: u32) -> Result<(), String> {
                     seen.local += 1;
                 } else {
                     seen.outside += 1;
-                    *seen.per_second.entry(address.timestamp / ticks).or_default() += 1;
-                    *seen.by_port.entry(local_port).or_default() += 1;
-                    seen.first_packet
-                        .entry((local_port, remote, remote_port))
-                        .or_insert(address.timestamp);
+                    count(&mut seen.per_second, address.timestamp / ticks);
+                    count(&mut seen.by_port, local_port);
+                    note_first(&mut seen.first_packet, (local_port, remote, remote_port), address.timestamp);
                 }
             }
         });
@@ -115,9 +133,11 @@ pub fn run(store: &Store, seconds: u32) -> Result<(), String> {
                     continue;
                 };
                 let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-                seen.opened
-                    .entry((socket.local_port, remote, socket.remote_port))
-                    .or_insert((address.timestamp, socket.process_id));
+                note_first(
+                    &mut seen.opened,
+                    (socket.local_port, remote, socket.remote_port),
+                    (address.timestamp, socket.process_id),
+                );
             }
         });
 
@@ -133,9 +153,7 @@ pub fn run(store: &Store, seconds: u32) -> Result<(), String> {
                     continue;
                 }
                 let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-                seen.binds
-                    .entry(socket.local_port)
-                    .or_insert((address.timestamp, socket.process_id));
+                note_first(&mut seen.binds, socket.local_port, (address.timestamp, socket.process_id));
             }
         });
     });
@@ -193,17 +211,22 @@ fn report(store: &Store, seen: &Seen, seconds: u32, ticks: i64) {
             Vec::new()
         }
     };
+    // Хозяева портов — картами, а не поиском по спискам на каждый порт:
+    // портов и потоков бывают тысячи, и поиск выходил квадратичным.
+    let mut by_flow: HashMap<u16, u32> = HashMap::new();
+    for ((local, _, _), (_, pid)) in &seen.opened {
+        by_flow.entry(*local).or_insert(*pid);
+    }
+    let mut by_table: HashMap<u16, u32> = HashMap::new();
+    for (local, pid) in &table {
+        by_table.entry(*local).or_insert(*pid);
+    }
     let owner = |port: u16| -> Option<u32> {
         seen.binds
             .get(&port)
             .map(|(_, pid)| *pid)
-            .or_else(|| {
-                seen.opened
-                    .iter()
-                    .find(|((local, _, _), _)| *local == port)
-                    .map(|(_, (_, pid))| *pid)
-            })
-            .or_else(|| table.iter().find(|(local, _)| *local == port).map(|(_, pid)| *pid))
+            .or_else(|| by_flow.get(&port).copied())
+            .or_else(|| by_table.get(&port).copied())
     };
     let mut talkers: HashMap<String, usize> = HashMap::new();
     for (port, count) in &seen.by_port {
@@ -282,6 +305,22 @@ mod tests {
         for address in ["1.1.1.1", "8.8.8.8", "104.26.13.205"] {
             assert!(!stays_home(address.parse().unwrap()), "{address}");
         }
+    }
+
+    #[test]
+    fn maps_stop_growing_at_their_limit() {
+        let mut map: HashMap<u32, usize> = HashMap::new();
+        for key in 0..(MAP_LIMIT as u32 + 10) {
+            count(&mut map, key);
+        }
+        assert_eq!(map.len(), MAP_LIMIT);
+        // Уже известный ключ считается и сверх предела.
+        count(&mut map, 0);
+        assert_eq!(map[&0], 2);
+        let mut first: HashMap<u32, i64> = HashMap::new();
+        note_first(&mut first, 1, 10);
+        note_first(&mut first, 1, 20);
+        assert_eq!(first[&1], 10);
     }
 
     #[test]

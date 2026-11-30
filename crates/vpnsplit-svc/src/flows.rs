@@ -37,7 +37,7 @@ pub struct Key {
     pub remote_port: u16,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Table {
     tunneled: HashMap<Key, Flow>,
 }
@@ -132,12 +132,28 @@ pub type Sighting = (u32, Option<u64>, bool, Option<u64>);
 /// То же для отметок о номерах (`settled`, решения о заказчиках имён):
 /// процесс, запущенный между копией отметок и снимком, в снимок не попал
 /// бы, и его свежая отметка стёрлась бы.
+///
+/// И для счётчиков процессов (`redirect::Engine::seen`): их снимает событие
+/// о завершении, а потерянное событие оставляло их навсегда — и номер с
+/// чужими счётчиками доставался новому хозяину.
 #[derive(Default, Debug)]
 pub struct Absence {
     /// Члены (номер и время создания), которых не было в прошлом снимке.
     members: std::collections::HashSet<(u32, Option<u64>)>,
     /// Номера с отметками, которых не было в прошлом снимке.
     marks: std::collections::HashSet<u32>,
+    /// Номера со счётчиками: время создания хозяина, каким его застал
+    /// прошлый проход (`None` — не узнать), и не было ли номера в снимке.
+    counted: std::collections::HashMap<u32, Counted>,
+}
+
+/// Что прошлый проход чистки знает о номере со счётчиками.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Counted {
+    /// Был в снимке; время создания хозяина, если его удалось узнать.
+    Alive(Option<u64>),
+    /// Не было в снимке.
+    Missing,
 }
 
 impl Absence {
@@ -177,11 +193,46 @@ impl Absence {
         stale
     }
 
+    /// Чьи счётчики выбросить на этом проходе. `counted` — номера со
+    /// счётчиками (скопированы до снимка), есть ли номер в снимке и время
+    /// создания его нынешнего хозяина (`None` — не узнать).
+    ///
+    /// Нет в снимке — как и у членов, только на втором проходе подряд: до
+    /// него счётчики ещё может забрать запоздавший приём в родословную
+    /// (`release` складывает их в счёт правила). Номер жив, но время
+    /// создания не то, что в прошлый раз, — хозяин сменился, а события о
+    /// завершении прежнего не было: его счётчики новому не достаются.
+    /// Номер, которого больше нет среди счётчиков, забывается.
+    pub fn stale_counters(&mut self, counted: impl IntoIterator<Item = (u32, bool, Option<u64>)>) -> Vec<u32> {
+        let mut next = std::collections::HashMap::new();
+        let mut stale = Vec::new();
+        for (pid, alive, born) in counted {
+            let before = self.counted.get(&pid).copied();
+            if !alive {
+                if before == Some(Counted::Missing) {
+                    stale.push(pid);
+                } else {
+                    next.insert(pid, Counted::Missing);
+                }
+                continue;
+            }
+            match before {
+                Some(Counted::Alive(Some(was))) if born.is_some_and(|now| now != was) => stale.push(pid),
+                _ => {
+                    next.insert(pid, Counted::Alive(born));
+                }
+            }
+        }
+        self.counted = next;
+        stale
+    }
+
     /// Пришло событие о запуске процесса с этим номером: он жив, и то, что
     /// чистка заметила о прежнем хозяине номера, к нему не относится.
     pub fn started(&mut self, pid: u32) {
         self.members.retain(|(member, _)| *member != pid);
         self.marks.remove(&pid);
+        self.counted.remove(&pid);
     }
 }
 
@@ -843,6 +894,30 @@ mod tests {
         // 3 стёрт и в копию не попал; 4 нет второй раз.
         assert_eq!(absence.stale_marks([1, 2, 4], &alive), std::collections::HashSet::from([4]));
         assert!(absence.stale_marks([1, 2], &alive).is_empty());
+    }
+
+    /// Счётчики мёртвого номера выбрасываются на втором проходе подряд, а
+    /// номера, доставшегося другому процессу, — сразу, как это видно.
+    #[test]
+    fn counters_of_dead_and_reused_numbers_are_dropped() {
+        let mut absence = Absence::default();
+        // 5 жив, 6 уже нет, у 7 время не узнать.
+        assert!(absence.stale_counters([(5, true, Some(100)), (6, false, None), (7, true, None)]).is_empty());
+        // 6 нет второй раз; у 5 другой хозяин; 7 по-прежнему не узнать.
+        assert_eq!(
+            absence.stale_counters([(5, true, Some(200)), (6, false, None), (7, true, None)]),
+            vec![5, 6]
+        );
+        // 5 выброшен и вернулся с новым хозяином — с чистого листа.
+        assert!(absence.stale_counters([(5, true, Some(200)), (7, true, Some(300))]).is_empty());
+        assert!(absence.stale_counters([(5, true, Some(200)), (7, true, Some(300))]).is_empty());
+        // Пропавший на один проход и вернувшийся — не выбрасывается.
+        assert!(absence.stale_counters([(5, false, None)]).is_empty());
+        assert!(absence.stale_counters([(5, true, Some(200))]).is_empty());
+        // Событие о запуске стирает замеченное о прежнем хозяине.
+        assert!(absence.stale_counters([(8, false, None)]).is_empty());
+        absence.started(8);
+        assert!(absence.stale_counters([(8, false, None)]).is_empty());
     }
 
     #[test]

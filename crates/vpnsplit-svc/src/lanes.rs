@@ -187,21 +187,53 @@ pub struct Pushed {
 /// Достаёт из журнала OpenVPN последнюю строку `PUSH_REPLY` и читает из
 /// неё серверы имён и маршруты. Чего не понял — пропускает: лучше не знать
 /// маршрута, чем придумать его.
+#[cfg(test)]
 pub fn pushed(log: &str) -> Pushed {
-    let mut found = Pushed::default();
-    // Длинные указания сервер шлёт несколькими строками подряд, помечая
-    // все, кроме последней, «push-continuation 2». Новая строка без такой
-    // предшественницы — указания нового подключения, прежние неверны.
-    let mut options: Vec<&str> = Vec::new();
-    let mut continuing = false;
-    for line in log.lines().filter(|line| line.contains("PUSH_REPLY")) {
-        let said = line.split("PUSH_REPLY").nth(1).unwrap_or_default().trim_end_matches(['\'', '"', ' ']);
-        if !continuing {
-            options.clear();
-        }
-        options.extend(said.split(','));
-        continuing = said.contains("push-continuation 2");
+    let mut scan = PushScan::default();
+    for line in log.lines() {
+        scan.line(line);
     }
+    scan.pushed()
+}
+
+/// Разбор указаний сервера по строкам журнала, по мере того как они
+/// приходят: журнал дочитывается кусками (`vpn::Vpn::pushed`), и
+/// перечитывать его с начала ради последней `PUSH_REPLY` незачем.
+#[derive(Default, Debug, Clone)]
+pub struct PushScan {
+    /// Указания последнего подключения (части `PUSH_REPLY` через запятую).
+    options: Vec<String>,
+    /// Последняя строка просила продолжения.
+    continuing: bool,
+}
+
+impl PushScan {
+    /// Ещё одна строка журнала.
+    pub fn line(&mut self, line: &str) {
+        if !line.contains("PUSH_REPLY") {
+            return;
+        }
+        // Длинные указания сервер шлёт несколькими строками подряд, помечая
+        // все, кроме последней, «push-continuation 2». Новая строка без
+        // такой предшественницы — указания нового подключения, прежние
+        // неверны.
+        let said = line.split("PUSH_REPLY").nth(1).unwrap_or_default().trim_end_matches(['\'', '"', ' ']);
+        if !self.continuing {
+            self.options.clear();
+        }
+        self.options.extend(said.split(',').map(str::to_owned));
+        self.continuing = said.contains("push-continuation 2");
+    }
+
+    /// Что назначено по прочитанному.
+    pub fn pushed(&self) -> Pushed {
+        read_options(self.options.iter().map(String::as_str))
+    }
+}
+
+/// Серверы имён и маршруты из указаний сервера.
+fn read_options<'a>(options: impl Iterator<Item = &'a str>) -> Pushed {
+    let mut found = Pushed::default();
     for option in options {
         let words: Vec<&str> = option.split_whitespace().collect();
         match words.as_slice() {
@@ -343,5 +375,23 @@ mod tests {
         let again = format!("{log}2026-11-23 03:00:00 PUSH: Received control message: 'PUSH_REPLY,ping 10'\n");
         assert_eq!(pushed(&again), Pushed::default());
         assert_eq!(pushed("ничего похожего"), Pushed::default());
+    }
+
+    /// Разбор по строкам помнит указания и тогда, когда журнал обрезан и
+    /// дальше идёт без них, а продолжение `push-continuation` склеивает.
+    #[test]
+    fn orders_survive_a_cut_log_and_span_lines() {
+        let mut scan = PushScan::default();
+        scan.line("x PUSH: Received control message: 'PUSH_REPLY,dhcp-option DNS 10.0.0.2,push-continuation 2'");
+        scan.line("x OPTIONS IMPORT: что-то между");
+        scan.line("x PUSH: Received control message: 'PUSH_REPLY,route 10.1.0.0 255.255.0.0'");
+        // Журнал обрезали: дальше строки без указаний — разобранное остаётся.
+        scan.line("x Initialization Sequence Completed");
+        let found = scan.pushed();
+        assert_eq!(found.dns, [Ipv4Addr::new(10, 0, 0, 2)]);
+        assert_eq!(found.routes, [net([10, 1, 0, 0], 16)]);
+        // Новое подключение — новые указания вместо прежних.
+        scan.line("x PUSH: Received control message: 'PUSH_REPLY,dhcp-option DNS 10.0.0.9'");
+        assert_eq!(scan.pushed(), Pushed { dns: vec![Ipv4Addr::new(10, 0, 0, 9)], routes: vec![] });
     }
 }

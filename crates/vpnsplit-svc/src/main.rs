@@ -165,14 +165,72 @@ fn print_help() {
     println!("список доступны без прав.");
 }
 
-fn run_console() -> Result<(), String> {
-    let store = store::Store::for_console()?;
-    let _daemon = daemon::start(store)?;
-    eprintln!("служба работает в консоли. Ctrl+C — выход.");
-    // Главный поток просто спит: вся работа — в обработчиках и потоке канала.
-    loop {
-        std::thread::park();
+/// Консоль просит уйти (Ctrl+C, Ctrl+Break, закрытие окна, выход из
+/// системы): главный поток ждёт этого и выходит обычным путём.
+static CONSOLE_QUIT: (std::sync::Mutex<ConsoleQuit>, std::sync::Condvar) =
+    (std::sync::Mutex::new(ConsoleQuit { asked: false, done: false }), std::sync::Condvar::new());
+
+struct ConsoleQuit {
+    /// Попросили уйти.
+    asked: bool,
+    /// Служба остановлена — обработчику можно возвращаться.
+    done: bool,
+}
+
+/// Сколько обработчик консоли ждёт остановки службы. Windows и сама даёт
+/// на закрытие окна около пяти секунд, а потом завершает процесс; на Ctrl+C
+/// срока нет, но висеть в нём вечно незачем.
+const CONSOLE_QUIT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Обработчик консоли: будит главный поток и ждёт, пока тот остановит
+/// службу. Возврат из обработчика при закрытии окна значит «процесс можно
+/// завершать», поэтому вернуться раньше остановки нельзя.
+unsafe extern "system" fn on_console_quit(_kind: u32) -> windows_sys::Win32::Foundation::BOOL {
+    let (lock, signal) = &CONSOLE_QUIT;
+    let mut quit = lock.lock().unwrap_or_else(|e| e.into_inner());
+    quit.asked = true;
+    signal.notify_all();
+    let deadline = std::time::Instant::now() + CONSOLE_QUIT_PATIENCE;
+    while !quit.done {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+        quit = signal.wait_timeout(quit, left).unwrap_or_else(|e| e.into_inner()).0;
     }
+    1
+}
+
+fn run_console() -> Result<(), String> {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    let store = store::Store::for_console()?;
+    // Обработчик — до службы: Ctrl+C, нажатый, пока она поднимается, иначе
+    // убил бы процесс по-старому, без остановки.
+    let handled = unsafe { SetConsoleCtrlHandler(Some(on_console_quit), 1) } != 0;
+    let daemon = daemon::start(store)?;
+    if handled {
+        eprintln!("служба работает в консоли. Ctrl+C — выход.");
+    } else {
+        eprintln!(
+            "служба работает в консоли. Обработчик Ctrl+C не встал ({}) — выход без остановки \
+             перехвата и записи родословной",
+            std::io::Error::last_os_error()
+        );
+    }
+    // Главный поток ждёт просьбы уйти: вся работа — в обработчиках и потоке
+    // канала. Раньше он спал вечно, и Ctrl+C завершал процесс без `Drop`
+    // службы: родословная не записывалась, своё подключение OpenVPN не
+    // опускалось по-хорошему.
+    let (lock, signal) = &CONSOLE_QUIT;
+    {
+        let mut quit = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !quit.asked {
+            quit = signal.wait(quit).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    eprintln!("останавливаюсь…");
+    daemon.log("остановка по Ctrl+C в консоли");
+    drop(daemon);
+    lock.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+    signal.notify_all();
+    Ok(())
 }
 
 fn ask(request: &Request) -> Result<Response, String> {
@@ -201,6 +259,9 @@ fn status() -> Result<(), String> {
             match &s.divert {
                 Some(line) => {
                     println!("путь B:    {line}");
+                    if let Some(restarted) = &s.divert_restarted {
+                        println!("сбой:      {restarted}");
+                    }
                     // Поднятый перехват ещё не значит, что приложение
                     // ведётся: под правилом может не быть ни одного процесса.
                     println!("ведутся:   {}", names(&s.supervised));
@@ -286,7 +347,9 @@ fn watch() -> Result<(), String> {
     let events = vpnsplit_net::pipe::subscribe().map_err(|e| format!("{e}. Служба запущена?"))?;
     eprintln!("жду событий, Ctrl+C — выход");
     for event in events {
-        let event = event.map_err(|e| e.to_string())?;
+        // Служба бросает подписчика, который долго не читает (например,
+        // пока в консоли выделен текст): тогда просто запустить заново.
+        let event = event.map_err(|e| format!("{e}. Подписка прервана — запусти watch ещё раз"))?;
         let text = match &event {
             Event::TunnelChanged(t) => format!("туннель: {}", describe(t)),
             Event::PolicyChanged(p) => format!("политика: правил {}", p.rules.len()),
@@ -310,7 +373,7 @@ fn watch() -> Result<(), String> {
         };
         println!("{}  {text}", clock());
     }
-    eprintln!("служба закрыла канал");
+    eprintln!("служба закрыла канал: остановлена или бросила подписку, которую долго не читали");
     Ok(())
 }
 

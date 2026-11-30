@@ -25,6 +25,16 @@
 //!
 //! Принятое правило проверяется ещё раз там, где на программу ставится
 //! фильтр (`vet`): путь к ней мог стать ссылкой уже после проверки.
+//!
+//! Программы на сетевых путях (`\\сервер\общая\…`, сетевой диск, ссылка на
+//! общую папку) без прав в список не ставятся вовсе. Служба работает от
+//! имени SYSTEM, и любое обращение к такому файлу — поставить фильтр,
+//! проверить, есть ли он, — было бы входом на чужой сервер учётной записью
+//! компьютера (см. `vpnsplit_net::netpath`). Служба такие файлы и сама не
+//! открывает, даже по правилу администратора. Фильтры WFP по такому
+//! правилу встают, только если путь написан как сетевая папка: знак
+//! приложения тогда строится по строке, без обращения к серверу. У сетевого
+//! диска и ссылки на общую папку фильтров нет.
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -79,6 +89,8 @@ pub enum Foreign {
     System,
     Store,
     OtherUser,
+    /// Сетевой путь: служба к нему не обращается (см. описание модуля).
+    Network,
 }
 
 impl Foreign {
@@ -90,6 +102,10 @@ impl Foreign {
                 "это программа из общего каталога приложений Store (WindowsApps), она общая для всех пользователей"
             }
             Foreign::OtherUser => "программа лежит в профиле другого пользователя",
+            Foreign::Network => {
+                "программа лежит на другом компьютере (сетевая папка или сетевой диск), а служба работает \
+                 от имени системы и к другим компьютерам не обращается. Скопируй программу на свой диск"
+            }
         }
     }
 }
@@ -103,9 +119,15 @@ pub fn admit(new: &Policy, current: &Policy, places: &Places, sid: Option<&str>)
     for rule in fresh(new, current) {
         let AppTarget::Executable(path) = &rule.target else { continue };
         if let Some(foreign) = foreign(path, places, sid) {
+            // Сетевой программе окно администратора почти не поможет:
+            // правило встанет, но запреты WFP будут только у пути,
+            // написанного как `\\сервер\общая\…`, а не у сетевого диска.
+            let hint = match foreign {
+                Foreign::Network => "",
+                _ => ". Добавь её из окна, запущенного от имени администратора",
+            };
             return Err(format!(
-                "без прав администратора «{}» в список не добавить: {}. Путь: {}. \
-                 Добавь её из окна, запущенного от имени администратора",
+                "без прав администратора «{}» в список не добавить: {}. Путь: {}{hint}",
                 rule.target.display_name(),
                 foreign.why(),
                 path.display()
@@ -126,17 +148,28 @@ pub fn fresh<'a>(new: &'a Policy, current: &'a Policy) -> impl Iterator<Item = &
 /// на самом деле. Второе ловит обходы через точку соединения в своём
 /// профиле, короткие имена 8.3 и прочие написания одного файла: Windows
 /// запрет на программу ставит по настоящему файлу, а не по строке.
+///
+/// Сетевой путь отклоняется сразу, по строке, — до любого обращения к
+/// файлу. Путь с буквой диска, который через ссылку по дороге или сетевой
+/// диск ведёт на другой компьютер, — тоже, но после проверки по написанию.
+/// Настоящий файл служба ищет `netpath::open_local`: ссылки при этом
+/// читаются, а не проходятся, и подменённый ссылкой каталог даёт отказ, а
+/// не обращение к серверу. Имя файла берётся у открытого дескриптора.
 pub fn foreign(path: &Path, places: &Places, sid: Option<&str>) -> Option<Foreign> {
+    if vpnsplit_net::netpath::is_network(path) {
+        return Some(Foreign::Network);
+    }
     let Some(written) = normalize(path) else { return Some(Foreign::NotAbsolute) };
     if let Some(foreign) = classify(&written, places, sid) {
         return Some(foreign);
     }
-    // Сетевые пути служба не открывает: от имени SYSTEM она представилась
-    // бы чужому серверу учётной записью машины.
-    if written.starts_with(r"\\") {
-        return None;
-    }
-    let real = std::fs::canonicalize(path).ok().and_then(|real| normalize(&real))?;
+    let real = match vpnsplit_net::netpath::open_local(path) {
+        Ok(file) => file.dos_name().and_then(|real| normalize(&real))?,
+        Err(vpnsplit_net::netpath::Refusal::Network) => return Some(Foreign::Network),
+        // Файла нет или не открыть — смотреть не на что; фильтр на него
+        // ставится после ещё одной проверки (`vet`).
+        Err(_) => return None,
+    };
     classify(&real, places, sid)
 }
 
@@ -514,6 +547,40 @@ mod tests {
         assert_eq!(redirected("svchost.exe", r"C:\Windows\System32\svchost.exe"), Some(Foreign::NotAbsolute));
         assert!(vet(Path::new("svchost.exe"), Path::new(r"C:\Windows\System32\svchost.exe")).is_err());
         assert_eq!(vet(Path::new(r"C:\Windows\notepad.exe"), Path::new(r"c:\windows\NOTEPAD.EXE")), Ok(()));
+    }
+
+    #[test]
+    fn programs_on_other_computers_are_refused_without_touching_them() {
+        // `.invalid` не разрешается ни в одной сети: случись обращение, оно
+        // никуда бы не ушло, но и тест бы его заметил по времени.
+        for path in [
+            r"\\vpnsplit-test.invalid\share\app.exe",
+            r"//vpnsplit-test.invalid/share/app.exe",
+            r"\\?\UNC\vpnsplit-test.invalid\share\app.exe",
+            r"\\?\unc\vpnsplit-test.invalid\share\app.exe",
+            r"\??\UNC\vpnsplit-test.invalid\share\app.exe",
+            r"\\.\UNC\vpnsplit-test.invalid\share\app.exe",
+            r"\\vpnsplit-test.invalid@SSL@443\DavWWWRoot\app.exe",
+            r"\\vpnsplit-test.invalid@8080\share\app.exe",
+            r"\\127.0.0.1\c$\Users\klyaksa\app.exe",
+            r"\\?\GLOBALROOT\Device\Mup\vpnsplit-test.invalid\share\app.exe",
+        ] {
+            let started = std::time::Instant::now();
+            assert_eq!(foreign(Path::new(path), &places(), Some(ME)), Some(Foreign::Network), "{path}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(1), "{path}: похоже, обращение было");
+        }
+    }
+
+    #[test]
+    fn a_network_rule_is_refused_with_a_reason_but_an_old_one_survives() {
+        let path = PathBuf::from(r"\\vpnsplit-test.invalid\share\app.exe");
+        let network = AppRule::tunnel(AppTarget::Executable(path));
+        let new = Policy { rules: vec![network], ..Policy::default() };
+        let refused = admit(&new, &Policy::default(), &places(), Some(ME)).unwrap_err();
+        assert!(refused.contains("другом компьютере") && refused.contains("app.exe"), "{refused}");
+        // Правило администратора, уже стоящее в списке, сохранению без прав
+        // не мешает: проверяются только новые и изменённые.
+        assert_eq!(admit(&new, &new, &places(), Some(ME)), Ok(()));
     }
 
     #[test]

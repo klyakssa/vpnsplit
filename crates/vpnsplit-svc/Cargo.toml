@@ -32,6 +32,9 @@ features = [
     "Win32_System_LibraryLoader",
     # Профили пользователей: чьи программы правит обычный клиент.
     "Win32_System_Registry",
+    # Зависимость от BFE дописывается к уже установленной службе, не трогая
+    # прочей её настройки (`service::ensure_dependencies`).
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ]

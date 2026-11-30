@@ -45,13 +45,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use vpnsplit_core::{ovpn, Policy, Routing, VpnAction, VpnState};
 use vpnsplit_net::iface;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
 
 /// Список подключений: номера и имена. Сами конфиги лежат рядом, по файлу
 /// на подключение, и читать их могут только SYSTEM и администраторы.
@@ -124,6 +124,22 @@ const FOREIGN_RECHECK: Duration = Duration::from_secs(30);
 const NAME_LIMIT: usize = 40;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Сколько ждать tapctl.exe. Установка адаптера — это секунды, на
+/// медленной машине с антивирусом — десятки; дольше — зависла.
+const TAPCTL_LIMIT: Duration = Duration::from_secs(60);
+/// Как часто, ожидая служебную программу, смотреть, не пора ли бросить.
+const TOOL_STEP: Duration = Duration::from_millis(100);
+/// Сколько байт сказанного программой в stderr держать: нужна последняя
+/// строка с причиной, а не всё, что она напишет.
+const TOOL_SAID_LIMIT: u64 = 64 * 1024;
+/// Сколько ждать конца программы, которую уже гасим. Программа, застрявшая
+/// в ядре (в установке драйвера), может не умереть и от `kill` — тогда её
+/// бросаем, а не держим поток присмотра.
+const TOOL_KILL_PATIENCE_MS: u32 = 5_000;
+/// Сколько после выхода программы дочитывать её stderr. Если пишущий конец
+/// унёс потомок вне задания, конца чтения не будет вовсе.
+const TOOL_TALE_PATIENCE: Duration = Duration::from_secs(2);
 
 /// Что сейчас с подключением.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -202,7 +218,9 @@ impl Hub {
     /// Свободный — значит не поднятый и не занятый другим нашим
     /// подключением. Поднятый чужой адаптер трогать нельзя: по нему идёт
     /// чья-то работа.
-    fn claim(&self, id: u32) -> Result<String, String> {
+    ///
+    /// `stop` — подключение уходит: заводить адаптер больше незачем.
+    fn claim(&self, id: u32, stop: &dyn Fn() -> bool) -> Result<String, String> {
         let mut created = false;
         loop {
             {
@@ -224,7 +242,7 @@ impl Hub {
             }
             // Новый адаптер заводится без замка: это секунды, а про занятые
             // адаптеры спрашивают на каждый запрос состояния.
-            create_adapter(&self.store, id)?;
+            create_adapter(&self.store, id, stop)?;
             created = true;
         }
     }
@@ -250,19 +268,21 @@ impl Hub {
 }
 
 /// Заводит ещё один адаптер TAP — программой из состава OpenVPN.
-fn create_adapter(store: &Store, id: u32) -> Result<(), String> {
+///
+/// Зовётся из потока присмотра, а его дожидается остановка службы. Поэтому
+/// tapctl ждём не дольше `TAPCTL_LIMIT` и бросаем сразу, как только
+/// подключение уходит (`stop`): зависшая установка драйвера иначе держала
+/// бы остановку службы вечно.
+fn create_adapter(store: &Store, id: u32, stop: &dyn Fn() -> bool) -> Result<(), String> {
     let Some(tool) = find_openvpn().map(|exe| exe.with_file_name("tapctl.exe")).filter(|p| p.is_file())
     else {
         return Err("свободных адаптеров OpenVPN нет, а завести новый нечем (нет tapctl.exe)".to_owned());
     };
     let name = format!("vpnsplit TAP {id}");
-    let output = std::process::Command::new(&tool)
-        .args(["create", "--hwid", "root\\tap0901", "--name", &name])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("tapctl.exe не запустился: {e}"))?;
-    if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr);
+    let args = ["create", "--hwid", "root\\tap0901", "--name", &name];
+    let (success, said) = run_tool(&tool, &args, TAPCTL_LIMIT, stop)
+        .map_err(|e| format!("новый адаптер OpenVPN не создан: tapctl.exe {e}"))?;
+    if !success {
         return Err(format!(
             "новый адаптер OpenVPN не создан: {}",
             said.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("tapctl причину не назвал").trim()
@@ -270,6 +290,87 @@ fn create_adapter(store: &Store, id: u32) -> Result<(), String> {
     }
     store.log(&format!("свои подключения: свободных адаптеров не было — заведён «{name}»"));
     Ok(())
+}
+
+/// Запускает служебную программу без окна, в задании «умереть вместе с
+/// нами», и ждёт её не дольше `limit`. `stop` спрашивается по ходу
+/// ожидания: правда — бросить, не дожидаясь срока. Брошенная программа
+/// гасится вместе со всем, что успела запустить.
+///
+/// Ответ — закончилась ли она успешно и что сказала в stderr (не больше
+/// `TOOL_SAID_LIMIT` байт); ошибка — не запустилась, не уложилась в срок
+/// или брошена.
+fn run_tool(tool: &Path, args: &[&str], limit: Duration, stop: &dyn Fn() -> bool) -> Result<(bool, String), String> {
+    let job = dying_job()?;
+    let mut child = std::process::Command::new(tool)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("не запустился: {e}"))?;
+    // Не вошла в задание (успела выйти или нет прав) — не беда: срок и
+    // `kill` ниже действуют и без него. Задание лишь гасит её потомков и не
+    // даёт ей пережить службу. Потомки вне задания могут унести с собой
+    // stderr — поэтому и его дочитываем со сроком.
+    unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
+    // stderr читается отдельно и сразу: программа, которой некуда писать,
+    // встала бы на записи и не вышла бы никогда.
+    let reader = child.stderr.take().and_then(|stderr| {
+        std::thread::Builder::new()
+            .name("tool-stderr".into())
+            .spawn(move || {
+                let mut said = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut std::io::Read::take(stderr, TOOL_SAID_LIMIT), &mut said);
+                said
+            })
+            .ok()
+    });
+    let deadline = Instant::now() + limit;
+    let outcome = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status.success()),
+            Ok(None) => {}
+            Err(e) => break Err(format!("не дождались: {e}")),
+        }
+        if stop() {
+            break Err("брошен: подключение уходит".to_owned());
+        }
+        if Instant::now() >= deadline {
+            break Err(format!("не закончил за {} с — прерван", limit.as_secs()));
+        }
+        std::thread::sleep(TOOL_STEP);
+    };
+    // Всё, что осталось в задании, — прочь: и брошенная программа, и то, что
+    // она могла запустить. После этого stderr закроется, и чтение кончится.
+    unsafe { TerminateJobObject(job.0, 1) };
+    if let Err(why) = outcome {
+        let _ = child.kill();
+        // Не `child.wait()`: застрявшая в ядре программа не выходит и после
+        // `kill`, а этот поток ждёт остановка службы. Хэндл процесса
+        // закроется вместе с `child` в любом случае.
+        let ended =
+            unsafe { WaitForSingleObject(child.as_raw_handle() as HANDLE, TOOL_KILL_PATIENCE_MS) } == WAIT_OBJECT_0;
+        // Брошенную программу не дослушиваем: поток чтения кончится сам,
+        // когда закроется последний пишущий конец.
+        return Err(if ended { why } else { format!("{why}; не вышел и после принудительного завершения — оставлен") });
+    }
+    let said = reader.and_then(|reader| hear_out(reader, TOOL_TALE_PATIENCE)).unwrap_or_default();
+    outcome.map(|success| (success, String::from_utf8_lossy(&said).into_owned()))
+}
+
+/// Дожидается потока чтения stderr не дольше `patience`. Не дождались —
+/// `None`: поток оставляем, он кончится, когда закроется пишущий конец.
+fn hear_out(reader: std::thread::JoinHandle<Vec<u8>>, patience: Duration) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + patience;
+    while !reader.is_finished() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    reader.join().ok()
 }
 
 /// Имена файлов одного подключения в каталоге данных.
@@ -314,6 +415,26 @@ pub struct Vpn {
     inner: Mutex<Inner>,
     woken: Condvar,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Журнал работающего OpenVPN глазами службы (`pushed`). Замок
+    /// последний: под ним в журнал службы не пишется и других не берётся.
+    log: Mutex<LogWatch>,
+}
+
+/// Журнал работающего OpenVPN, разобранный до `offset`.
+///
+/// Раньше `pushed` читал файл целиком на каждый вопрос (каждое событие
+/// сети, каждый GetStatus), а файл рос, пока жив OpenVPN: за недели работы —
+/// мегабайты на каждый вопрос. Теперь дочитывается только новое, а разбор
+/// указаний сервера копится (`lanes::PushScan`).
+#[derive(Default)]
+struct LogWatch {
+    /// Свой хэндл журнала, открытый на запись: через него журнал обрезается,
+    /// когда вырос сверх `LOG_LIMIT`. Есть, пока OpenVPN работает.
+    file: Option<std::fs::File>,
+    /// До какого места журнал разобран (после последнего целого перевода
+    /// строки).
+    offset: u64,
+    scan: lanes::PushScan,
 }
 
 /// Хэндл Windows, который закроется сам.
@@ -439,6 +560,7 @@ impl Vpn {
             }),
             woken: Condvar::new(),
             thread: Mutex::new(None),
+            log: Mutex::new(LogWatch::default()),
         })
     }
 
@@ -450,12 +572,36 @@ impl Vpn {
         self.store.log(&format!("подключение «{}»: {what}", self.name));
     }
 
-    /// Запускает поток присмотра.
+    /// То, что сказано на просьбу человека из окна: её может слать любой
+    /// вошедший и сколько угодно раз, поэтому частота таких строк
+    /// ограничена (`Store::log_limited`).
+    fn say_limited(&self, topic: &'static str, what: &str) {
+        self.store.log_limited(topic, || format!("подключение «{}»: {what}", self.name));
+    }
+
+    /// Запускает поток присмотра. Повторный вызов только сообщает, нужно ли
+    /// подключение: при старте службы канал работает раньше, чем доходит до
+    /// `Vpns::start`, и подключение, заведённое в этот промежуток, могли
+    /// запустить оба — с двумя потоками присмотра на один туннель, а первый
+    /// поток при этом терялся, и дождаться его на остановке было нельзя.
+    /// Подключению, которое уходит, поток не заводится.
     fn start(self: &Arc<Self>, wanted: bool) {
-        self.lock().wanted = wanted;
+        let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if thread.is_some() {
+            drop(thread);
+            self.set_wanted(wanted);
+            return;
+        }
+        {
+            let mut inner = self.lock();
+            if inner.leaving {
+                return;
+            }
+            inner.wanted = wanted;
+        }
         let vpn = self.clone();
         match std::thread::Builder::new().name("vpn".into()).spawn(move || vpn.run()) {
-            Ok(thread) => *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread),
+            Ok(started) => *thread = Some(started),
             Err(e) => self.say(&format!("поток присмотра не завёлся ({e}) — подключаться некому")),
         }
     }
@@ -528,7 +674,7 @@ impl Vpn {
         inner.poked = true;
         drop(inner);
         self.woken.notify_all();
-        self.say(if on { "включено человеком" } else { "отключено человеком" });
+        self.say_limited("подключение: выбор человека", if on { "включено человеком" } else { "отключено человеком" });
         Ok(())
     }
 
@@ -548,7 +694,7 @@ impl Vpn {
         inner.poked = true;
         drop(inner);
         self.woken.notify_all();
-        self.say("логин и пароль заменены");
+        self.say_limited("подключение: логин", "логин и пароль заменены");
         Ok(())
     }
 
@@ -593,7 +739,8 @@ impl Vpn {
             // Директивы, не ключи: показывать можно.
             note.push_str(&format!("; из него не сработает: {}", config.dropped.join("; ")));
         }
-        self.say(&note);
+        // Конфиг шлёт любой вошедший, и сколько угодно раз.
+        self.say_limited("подключение: конфиг", &note);
         let mut inner = self.lock();
         inner.remote = config.remote.clone();
         inner.askpass = config.needs_password;
@@ -613,10 +760,12 @@ impl Vpn {
         self.shutdown();
         for name in self.files.all() {
             if let Err(e) = self.store.remove(name) {
-                self.say(&format!("файл {name} не убран: {e}"));
+                self.say_limited("подключение: забыто", &format!("файл {name} не убран: {e}"));
             }
         }
-        self.say("забыто: конфиг и пароли убраны");
+        // Забыть подключение (и завести его снова) просит любой вошедший:
+        // частота строк ограничена, как у `accept`.
+        self.say_limited("подключение: забыто", "забыто: конфиг и пароли убраны");
     }
 
     /// Адаптер, на котором сейчас работает наш OpenVPN.
@@ -624,9 +773,37 @@ impl Vpn {
         matches!(self.lock().phase, Phase::Running).then(|| self.hub.adapter_of(self.id)).flatten()
     }
 
-    /// Что сервер назначил подключению — из журнала OpenVPN.
+    /// Что сервер назначил подключению — из журнала OpenVPN. Дочитывается
+    /// только то, что прибавилось с прошлого раза (`LogWatch`).
+    ///
+    /// Заодно журнал не даёт расти без предела: вырос сверх `LOG_LIMIT` —
+    /// обрезается до нуля. OpenVPN пишет в него с дописыванием в конец
+    /// (`spawn`), так что дальше пишет с начала, а разобранное раньше
+    /// (указания сервера) остаётся в памяти.
     fn pushed(&self) -> lanes::Pushed {
-        lanes::pushed(&read_log(&self.store.dir().join(&self.files.log)))
+        let path = self.store.dir().join(&self.files.log);
+        let mut cut = None;
+        let pushed = {
+            let mut watch = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            let LogWatch { file, offset, scan } = &mut *watch;
+            let size = read_new(&path, offset, |line| scan.line(line));
+            if let (Some(size), Some(file)) = (size, file.as_ref()) {
+                if size > LOG_LIMIT {
+                    cut = Some(file.set_len(0).map(|()| size));
+                    *offset = 0;
+                }
+            }
+            scan.pushed()
+        };
+        match cut {
+            Some(Ok(size)) => self.say(&format!(
+                "журнал OpenVPN вырос до {} МБ — обрезан, OpenVPN пишет его заново",
+                size / (1024 * 1024)
+            )),
+            Some(Err(e)) => self.say_limited("подключение: журнал", &format!("журнал OpenVPN не обрезан: {e}")),
+            None => {}
+        }
+        pushed
     }
 
     fn state(&self, address_of: &dyn Fn(&str) -> Option<Ipv4Addr>) -> VpnState {
@@ -645,14 +822,19 @@ impl Vpn {
         }
     }
 
-    /// Служба уходит или подключение убирают: опустить и дождаться потока.
-    fn shutdown(&self) {
+    /// Сказать потоку присмотра, что подключение уходит, не дожидаясь его.
+    fn leave(&self) {
         {
             let mut inner = self.lock();
             inner.leaving = true;
             inner.poked = true;
         }
         self.woken.notify_all();
+    }
+
+    /// Служба уходит или подключение убирают: опустить и дождаться потока.
+    fn shutdown(&self) {
+        self.leave();
         let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(thread) = thread {
             let _ = thread.join();
@@ -693,6 +875,9 @@ impl Vpn {
         if let Some(why) = why {
             self.stop(running, why);
         }
+        // Обрезать больше некого: журнал остаётся как есть до следующего
+        // запуска, который начнёт его заново.
+        self.log.lock().unwrap_or_else(|e| e.into_inner()).file = None;
         // Одноразовый код своё отслужил, каким бы ни был исход.
         let _ = self.store.remove(&self.files.once);
         self.hub.release(self.id);
@@ -724,7 +909,9 @@ impl Vpn {
                 }
                 failures += 1;
                 let pause = pause(failures);
-                let log = read_log(&self.store.dir().join(&self.files.log));
+                // Только хвост: причина и прощание — в последних строках, а
+                // журнал за недели работы бывает мегабайтами.
+                let log = read_tail(&self.store.dir().join(&self.files.log), LOG_TAIL);
                 // Повторять незачем: те же слова не подойдут и через
                 // минуту. Ждём нового конфига.
                 let by_code = self.lock().by_code;
@@ -865,6 +1052,12 @@ impl Vpn {
                     once_until = by_code.then(|| Instant::now() + ONCE_LIFE);
                     self.set_phase(Phase::Running);
                 }
+                // Запуск бросили, потому что подключение уходит (например,
+                // tapctl прерван): ни строки «повтор через», ни нового круга.
+                Err(_) if self.lock().leaving => {
+                    self.hub.release(self.id);
+                    let _ = self.store.remove(&self.files.once);
+                }
                 Err(Failure::Failed(why)) if by_code => {
                     self.hub.release(self.id);
                     let _ = self.store.remove(&self.files.once);
@@ -901,7 +1094,7 @@ impl Vpn {
             ));
         };
         let failed = |what: &str, e: std::io::Error| Failure::Failed(format!("{what}: {e}"));
-        let adapter = self.hub.claim(self.id).map_err(Failure::Failed)?;
+        let adapter = self.hub.claim(self.id, &|| self.lock().leaving).map_err(Failure::Failed)?;
 
         // Имя события — с номером нашего процесса: OpenVPN прежней службы,
         // если он почему-то ещё жив, наше событие не услышит, и наоборот.
@@ -943,8 +1136,12 @@ impl Vpn {
         let mut list = arguments(&dir.join(&self.files.config), askpass.as_deref(), auth.as_deref());
         list.extend(live_arguments(&event_name, &adapter));
         let log = dir.join(&self.files.log);
-        let Spawned { mut child, job } = spawn(&exe, list, &log).map_err(Failure::Failed)?;
+        let Spawned { mut child, job, log: keeper } = spawn(&exe, list, &log).map_err(Failure::Failed)?;
         let pid = child.id();
+        // Журнал начат заново — и разбор его тоже: указания прежнего
+        // подключения к новому не относятся.
+        *self.log.lock().unwrap_or_else(|e| e.into_inner()) =
+            LogWatch { file: Some(keeper), ..LogWatch::default() };
 
         let (tx, done) = channel();
         let vpn = self.clone();
@@ -995,6 +1192,14 @@ pub struct Vpns {
     /// второе затирало файлы первого. Порядок замков: `membership`, затем
     /// `index_serial`, затем `list`; `list` держится только коротко.
     membership: Mutex<()>,
+    /// Служба уходит (`shutdown`): новые подключения не заводятся, потоки
+    /// присмотра не запускаются. Ставится под `membership`.
+    leaving: std::sync::atomic::AtomicBool,
+    /// Номера подключений, которые сейчас забываются: их уже нет в списке, но
+    /// файлы ещё убираются. Новому подключению такие номера не выдаются.
+    /// Берётся последним (в том числе под `membership`) и держится коротко:
+    /// под ним ничего не ждут и других замков не берут.
+    retiring: Mutex<Vec<u32>>,
     /// Запись индекса — по одной за раз: снимок списка и запись идут под
     /// ним, иначе более старый снимок мог лечь на диск последним.
     index_serial: Mutex<()>,
@@ -1037,6 +1242,8 @@ impl Vpns {
             policy: Mutex::new(Policy::default()),
             started: std::sync::atomic::AtomicBool::new(false),
             membership: Mutex::new(()),
+            leaving: std::sync::atomic::AtomicBool::new(false),
+            retiring: Mutex::new(Vec::new()),
             index_serial: Mutex::new(()),
             index_trusted: std::sync::atomic::AtomicBool::new(trusted),
         });
@@ -1100,7 +1307,16 @@ impl Vpns {
     }
 
     /// Запускает потоки присмотра. Один раз, при старте службы.
+    ///
+    /// Под замком состава: канал работает раньше, и `set_config`, заводящий
+    /// подключение, либо успевает целиком до нас (и подключение запускается
+    /// здесь), либо видит `started` и запускает его сам. Двойной запуск
+    /// одного подключения `Vpn::start` всё равно сводит к одному потоку.
     pub fn start(&self, policy: &Policy) {
+        let _membership = self.membership.lock().unwrap_or_else(|e| e.into_inner());
+        if self.leaving.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = policy.clone();
         self.started.store(true, std::sync::atomic::Ordering::Release);
         let list = self.list().clone();
@@ -1167,6 +1383,11 @@ impl Vpns {
         // нового подключения выбирается и занимается за один раз. Проверка
         // OpenVPN вхолостую (секунды) идёт выше, без этого замка.
         let membership = self.membership.lock().unwrap_or_else(|e| e.into_inner());
+        // Служба уходит: заведённое сейчас подключение пережило бы остановку
+        // своих соседей, и его поток никто бы не дождался.
+        if self.leaving.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("служба останавливается — конфиг не принят".to_owned());
+        }
         let existing = self.list().iter().find(|vpn| same_name(&vpn.name, &name)).cloned();
         match existing {
             Some(vpn) => {
@@ -1174,7 +1395,8 @@ impl Vpns {
                 drop(membership);
             }
             None => {
-                let id = next_id(&self.list(), self.store.dir());
+                let retiring = self.retiring().clone();
+                let id = next_id(&self.list(), &retiring, self.store.dir());
                 let vpn = Vpn::new(&self.store, &self.hub, id, &name, &config);
                 if let Err(e) = vpn.accept(&config, secrets, checked) {
                     // Пароли пишутся раньше конфига и могли уже лечь. Номер
@@ -1190,10 +1412,12 @@ impl Vpns {
                 }
                 self.list().push(vpn.clone());
                 self.save_index();
-                drop(membership);
+                // Запуск — ещё под замком состава, как и в `start`: иначе
+                // он мог разминуться со стартом службы или с её остановкой.
                 if self.started.load(std::sync::atomic::Ordering::Acquire) {
                     vpn.start(false);
                 }
+                drop(membership);
                 self.apply_policy();
             }
         }
@@ -1219,7 +1443,7 @@ impl Vpns {
                     }
                 }
                 self.save_index();
-                vpn.say("теперь подключение по умолчанию");
+                vpn.say_limited("подключение: выбор человека", "теперь подключение по умолчанию");
                 // Нужным могло стать другое подключение.
                 self.apply_policy();
             }
@@ -1268,15 +1492,23 @@ impl Vpns {
                 None => Ok(()),
             };
         }
+        // Номера забытых подключений заняты, пока их файлы не убраны: новое
+        // подключение, получив такой номер, лишилось бы своих файлов, которые
+        // здесь ещё убираются (см. `next_id`).
+        self.retiring().extend(gone.iter().map(|vpn| vpn.id));
         self.save_index();
-        // Опускаются без замка списка: остановка OpenVPN — это секунды. А
-        // замок состава держится до конца: номер забытого подключения
-        // освободился, и новое, получив его, не должно лишиться своих
-        // файлов, которые здесь ещё убираются.
+        // Опускаются без замка списка и без замка состава: остановка OpenVPN
+        // — это секунды, а поток присмотра может как раз ждать tapctl. Замок
+        // состава держал бы всё это время и правку других подключений.
+        drop(membership);
+        // Сначала сказать всем, потом ждать каждого, как в `shutdown`.
+        for vpn in &gone {
+            vpn.leave();
+        }
         for vpn in &gone {
             vpn.retire();
         }
-        drop(membership);
+        self.retiring().retain(|id| !gone.iter().any(|vpn| vpn.id == *id));
         // Первым могло стать другое подключение — и нужным тоже.
         self.apply_policy();
         self.hub.changed();
@@ -1358,21 +1590,29 @@ impl Vpns {
             .collect()
     }
 
-    /// Служба уходит: опустить подключения и дождаться потоков.
+    /// Служба уходит: опустить подключения и дождаться потоков. После этого
+    /// новые подключения не заводятся (`leaving`): флаг ставится под замком
+    /// состава, так что начатый `set_config` либо успел положить своё
+    /// подключение в список (и оно опускается здесь), либо получит отказ.
     pub fn shutdown(&self) {
-        let list = self.list().clone();
+        let list = {
+            let _membership = self.membership.lock().unwrap_or_else(|e| e.into_inner());
+            self.leaving.store(true, std::sync::atomic::Ordering::Release);
+            self.list().clone()
+        };
         // Сначала сказать всем, потом ждать каждого: иначе остановка
         // трёх подключений шла бы втрое дольше.
         for vpn in &list {
-            let mut inner = vpn.lock();
-            inner.leaving = true;
-            inner.poked = true;
-            drop(inner);
-            vpn.woken.notify_all();
+            vpn.leave();
         }
         for vpn in &list {
             vpn.shutdown();
         }
+    }
+
+    /// Номера подключений, которые забываются прямо сейчас.
+    fn retiring(&self) -> MutexGuard<'_, Vec<u32>> {
+        self.retiring.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -1461,9 +1701,11 @@ fn id_of_file(name: &str) -> Option<u32> {
 /// Номер нового подключения: больше всех, что есть в списке **и на
 /// диске**. Файлы подключения, которого нет в списке (список не
 /// разобрался и отложен), новое не должно ни перезаписать, ни
-/// унаследовать — ни пароль, ни пометку «отключено человеком».
-fn next_id(list: &[Arc<Vpn>], dir: &Path) -> u32 {
-    let listed = list.iter().map(|vpn| vpn.id).max().unwrap_or(0);
+/// унаследовать — ни пароль, ни пометку «отключено человеком». И больше
+/// номеров, которые сейчас забываются (`retiring`): их файлы ещё
+/// убираются, а на диске могут уже и не значиться.
+fn next_id(list: &[Arc<Vpn>], retiring: &[u32], dir: &Path) -> u32 {
+    let listed = list.iter().map(|vpn| vpn.id).chain(retiring.iter().copied()).max().unwrap_or(0);
     let on_disk = std::fs::read_dir(dir)
         .map(|entries| {
             entries.flatten().filter_map(|entry| id_of_file(&entry.file_name().to_string_lossy())).max().unwrap_or(0)
@@ -1551,9 +1793,55 @@ fn probe_failure(log: &str) -> String {
 }
 
 /// Журнал читается как получится: в нём бывают сообщения Windows не в
-/// UTF-8, и терять из-за них причину незачем.
+/// UTF-8, и терять из-за них причину незачем. Целиком — только журнал
+/// проверки конфига: он живёт секунды.
 fn read_log(path: &Path) -> String {
     std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
+}
+
+/// Сколько журнала OpenVPN держать, прежде чем обрезать (`Vpn::pushed`).
+/// С `verb` не выше 4 и `--mute` за сутки набегают килобайты; столько —
+/// только если что-то сыплет строками.
+const LOG_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// Сколько хвоста журнала читать, чтобы понять, почему OpenVPN вышел.
+const LOG_TAIL: u64 = 64 * 1024;
+
+/// Последние `limit` байт журнала. Первая строка может оказаться
+/// обрезанной — причину ищут в последних.
+fn read_tail(path: &Path, limit: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        file.seek(SeekFrom::Start(size.saturating_sub(limit)))?;
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    read().map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
+}
+
+/// Дочитывает журнал с `offset` до последнего целого перевода строки и
+/// отдаёт прочитанное по строкам; `offset` сдвигается за последнюю целую.
+/// Файл короче `offset` — его обрезали: читается с начала. За раз — не
+/// больше `LOG_LIMIT`. Возвращает размер файла; `None` — не прочитался.
+fn read_new(path: &Path, offset: &mut u64, mut line: impl FnMut(&str)) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size < *offset {
+        *offset = 0;
+    }
+    file.seek(SeekFrom::Start(*offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.take((size - *offset).min(LOG_LIMIT)).read_to_end(&mut bytes).ok()?;
+    let complete = bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
+    for text in String::from_utf8_lossy(&bytes[..complete]).lines() {
+        line(text);
+    }
+    *offset += complete as u64;
+    Some(size)
 }
 
 /// Где лежит `openvpn.exe`. Только каталоги программ: туда пишет лишь
@@ -1572,20 +1860,17 @@ struct Spawned {
     child: std::process::Child,
     /// Закрытие хэндла гасит всё, что в задании осталось.
     job: Handle,
+    /// Свой хэндл журнала, открытый на запись (`LogWatch::file`).
+    log: std::fs::File,
 }
 
-/// Запускает OpenVPN: без окна, с журналом в файл, в задании, которое
-/// закроется вместе с нашим процессом, как бы тот ни завершился.
-fn spawn(exe: &Path, arguments: Vec<OsString>, log: &Path) -> Result<Spawned, String> {
-    let failed = |what: &str, e: std::io::Error| format!("{what}: {e}");
-    // Не `File::create`: тот прошёл бы по ссылке, подложенной на месте
-    // журнала, и служба от SYSTEM усекла бы чужой файл.
-    let output = crate::store::open_log(log, true).map_err(|e| failed("журнал OpenVPN не открылся", e))?;
-    let errors = output.try_clone().map_err(|e| failed("журнал OpenVPN не открылся", e))?;
-
+/// Задание «умереть вместе с нами»: закрытие его хэндла (и конец службы,
+/// как бы она ни завершилась) гасит всё, что в нём осталось.
+fn dying_job() -> Result<Handle, String> {
+    let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
     let job = Handle(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
     if job.0.is_null() {
-        return Err(failed("задание не создалось", std::io::Error::last_os_error()));
+        return Err(failed("задание не создалось"));
     }
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1598,8 +1883,25 @@ fn spawn(exe: &Path, arguments: Vec<OsString>, log: &Path) -> Result<Spawned, St
         )
     };
     if set == 0 {
-        return Err(failed("задание не настроилось", std::io::Error::last_os_error()));
+        return Err(failed("задание не настроилось"));
     }
+    Ok(job)
+}
+
+/// Запускает OpenVPN: без окна, с журналом в файл, в задании, которое
+/// закроется вместе с нашим процессом, как бы тот ни завершился.
+fn spawn(exe: &Path, arguments: Vec<OsString>, log: &Path) -> Result<Spawned, String> {
+    let failed = |what: &str, e: std::io::Error| format!("{what}: {e}");
+    // Не `File::create`: тот прошёл бы по ссылке, подложенной на месте
+    // журнала, и служба от SYSTEM усекла бы чужой файл.
+    let keeper = crate::store::open_log(log, true).map_err(|e| failed("журнал OpenVPN не открылся", e))?;
+    // OpenVPN получает свой хэндл — на дописывание в конец, а не тот, что
+    // выше: тогда журнал, обрезанный нашим хэндлом (`Vpn::pushed`), он
+    // продолжает с начала. С общим хэндлом он писал бы дальше со своего
+    // места, оставляя впереди дыру из нулей.
+    let output = crate::store::open_log(log, false).map_err(|e| failed("журнал OpenVPN не открылся", e))?;
+    let errors = output.try_clone().map_err(|e| failed("журнал OpenVPN не открылся", e))?;
+    let job = dying_job()?;
 
     let mut child = std::process::Command::new(exe)
         .args(arguments)
@@ -1618,7 +1920,7 @@ fn spawn(exe: &Path, arguments: Vec<OsString>, log: &Path) -> Result<Spawned, St
         let _ = child.wait();
         return Err(failed("OpenVPN не вошёл в задание", error));
     }
-    Ok(Spawned { child, job })
+    Ok(Spawned { child, job, log: keeper })
 }
 
 /// С чем OpenVPN запускается всегда — и вхолостую, и по-настоящему. Всё,
@@ -1646,6 +1948,11 @@ fn arguments(config: &Path, askpass: Option<&Path>, auth: Option<&Path>) -> Vec<
         // попросить, но пусть будет сказано и здесь.
         "--script-security",
         "1",
+        // Одинаковые строки подряд — не больше двадцати: сбой, повторяющийся
+        // на каждом пакете, иначе растил бы журнал на глазах. После конфига,
+        // так что его `mute` здесь не сильнее.
+        "--mute",
+        "20",
     ];
     list.extend(rest.into_iter().map(OsString::from));
     list
@@ -1754,12 +2061,47 @@ mod tests {
         list.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
     }
 
+    /// Журнал дочитывается с прошлого места и только до целой строки; файл,
+    /// ставший короче, читается с начала; хвост — последние байты.
+    #[test]
+    fn the_log_is_read_in_pieces_and_from_the_tail() {
+        let dir = std::env::temp_dir().join(format!("vpnsplit-vpn-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("openvpn.log");
+        let mut offset = 0;
+        let mut lines: Vec<String> = Vec::new();
+        std::fs::write(&path, "раз\nдва\nнедопи").unwrap();
+        assert_eq!(read_new(&path, &mut offset, |line| lines.push(line.to_owned())), Some("раз
+два
+недопи".len() as u64));
+        assert_eq!(lines, ["раз", "два"]);
+        assert_eq!(offset, "раз\nдва\n".len() as u64);
+        std::fs::write(&path, "раз\nдва\nнедописано\nтри\n").unwrap();
+        lines.clear();
+        read_new(&path, &mut offset, |line| lines.push(line.to_owned()));
+        assert_eq!(lines, ["недописано", "три"]);
+        // Обрезан — с начала.
+        std::fs::write(&path, "новое\n").unwrap();
+        lines.clear();
+        read_new(&path, &mut offset, |line| lines.push(line.to_owned()));
+        assert_eq!(lines, ["новое"]);
+        assert_eq!(offset, "новое\n".len() as u64);
+
+        std::fs::write(&path, "начало\nсередина\nконец\n").unwrap();
+        assert_eq!(read_tail(&path, 5), "ец\n");
+        assert_eq!(read_tail(&path, 1000), "начало\nсередина\nконец\n");
+        assert_eq!(read_tail(&dir.join("нет"), 10), "");
+        assert_eq!(read_new(&dir.join("нет"), &mut offset, |_| {}), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn openvpn_is_told_to_leave_the_machine_alone() {
         let line = words(arguments(Path::new(r"C:\ProgramData\vpnsplit\vpn-1.ovpn"), None, None));
         assert!(line.starts_with(r"--config C:\ProgramData\vpnsplit\vpn-1.ovpn "), "{line}");
         assert!(line.contains("--route-nopull"), "{line}");
         assert!(line.contains("--script-security 1"), "{line}");
+        assert!(line.ends_with("--mute 20"), "{line}");
         assert!(!line.contains("--askpass") && !line.contains("--auth-user-pass"), "{line}");
         // Вхолостую — ни события остановки, ни адаптера, ни маршрута: до
         // адаптера дело не доходит.
@@ -2064,6 +2406,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Долгая системная программа — `ping` по себе на полминуты.
+    fn slow_tool() -> PathBuf {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        PathBuf::from(root).join("System32").join("PING.EXE")
+    }
+
+    #[test]
+    fn a_hung_tool_is_cut_off_at_its_deadline() {
+        let started = Instant::now();
+        let error = run_tool(&slow_tool(), &["-n", "30", "127.0.0.1"], Duration::from_millis(300), &|| false)
+            .unwrap_err();
+        assert!(error.contains("не закончил"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_tool_is_dropped_as_soon_as_the_connection_leaves() {
+        let started = Instant::now();
+        let asked = std::cell::Cell::new(0);
+        // Третий вопрос «не пора ли» — уже пора.
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() >= 3
+        };
+        let error = run_tool(&slow_tool(), &["-n", "30", "127.0.0.1"], Duration::from_secs(60), &stop).unwrap_err();
+        assert!(error.contains("брошен"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_quick_tool_is_heard_out() {
+        // Неизвестный ключ: ping сразу выходит с ошибкой.
+        let (success, _) = run_tool(&slow_tool(), &["-нет-такого"], Duration::from_secs(30), &|| false).unwrap();
+        assert!(!success);
+    }
+
+    #[test]
+    fn a_tale_that_never_ends_is_not_awaited() {
+        let (tx, rx) = channel::<()>();
+        // Чтение, которое не кончается, пока жив `tx`, — как stderr,
+        // унесённый потомком вне задания.
+        let endless = std::thread::spawn(move || {
+            let _ = rx.recv();
+            b"never".to_vec()
+        });
+        let started = Instant::now();
+        assert!(hear_out(endless, Duration::from_millis(200)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(tx);
+        let done = std::thread::spawn(|| b"done".to_vec());
+        assert_eq!(hear_out(done, Duration::from_secs(5)).as_deref(), Some(&b"done"[..]));
+    }
+
     #[test]
     fn a_broken_list_is_set_aside_and_its_files_are_not_reused() {
         let dir = std::env::temp_dir().join(format!("vpnsplit-vpn-broken-{}", std::process::id()));
@@ -2082,7 +2477,9 @@ mod tests {
         assert!(dir.join("vpns.json.broken").is_file(), "битый список отложен");
         assert!(dir.join("vpn-1.ovpn").is_file(), "конфиг за битым списком не тронут");
         // Новое подключение не наследует ни номер, ни пометку «отключено».
-        assert_eq!(next_id(&vpns.list(), &dir), 2);
+        assert_eq!(next_id(&vpns.list(), &[], &dir), 2);
+        // Номер, который сейчас забывается, тоже занят, хотя в списке его нет.
+        assert_eq!(next_id(&vpns.list(), &[5], &dir), 6);
         assert_eq!(id_of_file("vpn-12.ovpn"), Some(12));
         assert_eq!(id_of_file("openvpn-3.log"), Some(3));
         assert_eq!(id_of_file("vpn-7.pass.tmp-1"), Some(7));

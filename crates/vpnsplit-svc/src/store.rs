@@ -17,13 +17,15 @@
 //! файлы политики. Каталог рядом с exe одинаков для всех.
 
 use crate::flows::Remembered;
+use std::collections::HashMap;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use vpnsplit_core::Policy;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_READ, HANDLE,
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_SHARING_VIOLATION, GENERIC_READ, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -36,7 +38,7 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
+    CreateDirectoryW, CreateFileW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION, DELETE,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     READ_CONTROL,
@@ -52,10 +54,19 @@ const DATA_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)
 /// Предел журнала службы. Больше — он уходит в `service.log.1` (прежний
 /// `.1` пропадает), и пишется новый. Строки пишутся и на запросы обычных
 /// пользователей, так что без предела журнал рос бы, пока не кончится диск.
+/// Если отложить не дают, больше двух пределов он всё равно не растёт (см.
+/// `Journal`).
 const LOG_LIMIT: u64 = 5 * 1024 * 1024;
 
-/// Копии `Store` делят один замок журнала — именно поэтому он под `Arc`.
-/// С отдельным замком у каждой копии строки в файле перемешивались бы.
+/// Сколько строк одного рода, которые может вызвать любой пользователь
+/// (отказы, правки списка, ошибки канала), попадает в журнал за
+/// `USER_LINES_EVERY`. Остальные считаются, и следующая строка говорит, о
+/// скольких промолчали (см. `Store::log_limited`).
+const USER_LINES_BURST: u32 = 5;
+const USER_LINES_EVERY: Duration = Duration::from_secs(60);
+
+/// Копии `Store` делят один журнал — именно поэтому он под `Arc`. С
+/// отдельным у каждой копии строки в файле перемешивались бы.
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
@@ -67,7 +78,10 @@ pub struct Store {
     /// Файлы с ключами создаются со своими правами (см. `save_secret`). В
     /// службе — всегда.
     private: bool,
-    log_lock: std::sync::Arc<Mutex<()>>,
+    journal: Arc<Journal>,
+    /// Частота строк, которые вызывает пользователь, — по роду строки.
+    /// Замок последний: под ним ничего не берётся и в журнал не пишется.
+    noise: Arc<Mutex<HashMap<&'static str, Hush>>>,
 }
 
 /// Файл, которым администратор разрешает проверки и опыты всем вошедшим
@@ -82,13 +96,7 @@ impl Store {
         // работает в нём вовсе: `guard_dir` либо даёт свой каталог, либо
         // ошибку, и тогда служба не запускается.
         let guard = guard_dir(&dir)?;
-        let store = Store {
-            dir,
-            echo: false,
-            protected: true,
-            private: true,
-            log_lock: std::sync::Arc::new(Mutex::new(())),
-        };
+        let store = Store::new(dir, false, true, true);
         if let Guard::Moved { aside, carried, owner_trusted } = guard {
             let taken = match (owner_trusted, carried.is_empty()) {
                 (true, false) => {
@@ -135,13 +143,7 @@ impl Store {
         let exe = std::env::current_exe().map_err(|e| format!("не удалось определить свой путь: {e}"))?;
         let dir = exe.with_file_name("vpnsplit-data");
         std::fs::create_dir_all(&dir).map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
-        Ok(Store {
-            dir,
-            echo: true,
-            protected: false,
-            private: false,
-            log_lock: std::sync::Arc::new(Mutex::new(())),
-        })
+        Ok(Store::new(dir, true, false, false))
     }
 
     pub fn dir(&self) -> &Path {
@@ -152,7 +154,18 @@ impl Store {
     /// экран: для разовой работы от имени самого пользователя (проверка
     /// конфига из консоли) и для тестов.
     pub fn scratch(dir: PathBuf) -> Self {
-        Store { dir, echo: false, protected: false, private: false, log_lock: std::sync::Arc::new(Mutex::new(())) }
+        Store::new(dir, false, false, false)
+    }
+
+    fn new(dir: PathBuf, echo: bool, protected: bool, private: bool) -> Self {
+        Store {
+            journal: Arc::new(Journal::new(dir.clone(), private)),
+            dir,
+            echo,
+            protected,
+            private,
+            noise: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     fn policy_path(&self) -> PathBuf {
@@ -422,31 +435,600 @@ impl Store {
     }
 
     pub fn log(&self, message: &str) {
-        let t = unsafe {
-            let mut t = std::mem::zeroed();
-            GetLocalTime(&mut t);
-            t
-        };
-        let line = format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}  {message}\n",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-        );
+        let line = stamped(message);
         if self.echo {
             eprint!("{line}");
         }
-        let _guard = self.log_lock.lock();
-        let path = self.dir.join("service.log");
-        let Ok(mut file) = open_log(&path, false) else { return };
-        if file.metadata().is_ok_and(|meta| meta.len() >= LOG_LIMIT) {
-            drop(file);
-            // Переименование заменяет прежний `.1`. Не вышло — пишем дальше
-            // в тот же: потерять строку хуже, чем перерасти предел.
-            let _ = std::fs::rename(&path, self.dir.join("service.log.1"));
-            let Ok(again) = open_log(&path, false) else { return };
-            file = again;
-        }
-        let _ = file.write_all(line.as_bytes());
+        self.journal.write(&line);
     }
+
+    /// Строка, которую может вызвать любой пользователь: отказ в запросе,
+    /// правка списка, ошибка канала. Таких одного рода (`topic`) — не
+    /// больше `USER_LINES_BURST` за `USER_LINES_EVERY`; о промолчанных
+    /// говорит следующая сказанная. Иначе пользователь без прав, повторяя
+    /// запрос в цикле, вытеснял бы из журнала всё остальное.
+    ///
+    /// Текст собирается, только если строка пойдёт в журнал.
+    pub fn log_limited(&self, topic: &'static str, message: impl FnOnce() -> String) {
+        let allowed = self
+            .noise
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(topic)
+            .or_insert_with(|| Hush::new(USER_LINES_BURST, USER_LINES_EVERY))
+            .allow(Instant::now());
+        if let Some(unsaid) = allowed {
+            self.log(&format!("{}{}", message(), unsaid_note(unsaid)));
+        }
+    }
+}
+
+/// Строка журнала: время и текст.
+fn stamped(message: &str) -> String {
+    format!("{}  {message}\n", clock())
+}
+
+/// Местное время — так, как оно стоит в начале строки журнала.
+fn clock() -> String {
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
+/// Ограничитель частоты строк журнала: не больше `burst` строк за `every`,
+/// о промолчанных — числом в следующей сказанной.
+///
+/// Окно открывает первая строка после тишины, и принятые строки его не
+/// сдвигают: цикл «отказ — успех — отказ» не начинает счёт заново.
+#[derive(Debug)]
+pub struct Hush {
+    burst: u32,
+    every: Duration,
+    since: Option<Instant>,
+    said: u32,
+    unsaid: usize,
+}
+
+impl Hush {
+    pub const fn new(burst: u32, every: Duration) -> Self {
+        Hush { burst, every, since: None, said: 0, unsaid: 0 }
+    }
+
+    /// Сказать ли строку сейчас. `Some(n)` — сказать, а до неё промолчали
+    /// о `n` таких же; `None` — промолчать (она посчитана).
+    pub fn allow(&mut self, now: Instant) -> Option<usize> {
+        let expired = match self.since {
+            None => true,
+            Some(since) => now.saturating_duration_since(since) >= self.every,
+        };
+        if expired {
+            self.since = Some(now);
+            self.said = 0;
+        }
+        if self.said >= self.burst {
+            self.unsaid += 1;
+            return None;
+        }
+        self.said += 1;
+        Some(std::mem::take(&mut self.unsaid))
+    }
+}
+
+/// Хвост строки о промолчанных: пусто, если не молчали.
+pub fn unsaid_note(unsaid: usize) -> String {
+    if unsaid == 0 {
+        String::new()
+    } else {
+        format!(" (и ещё {unsaid} таких строк с прошлой записи не записано)")
+    }
+}
+
+const LOG_FILE: &str = "service.log";
+const LOG_ASIDE: &str = "service.log.1";
+
+/// Запасной журнал: сюда идут строки, пока в `service.log` писать не дают
+/// (см. `Journal`). Права у него свои, как у файлов с ключами: SYSTEM и
+/// администраторы. Пользователь его не откроет — а значит, и не запрёт.
+const LOG_SPARE: &str = "service-spare.log";
+
+/// Отложить журнал в `.1` не удалось — следующая попытка, когда он
+/// дорастёт ещё на столько: пробовать на каждой строке незачем.
+const LOG_RETRY_STEP: u64 = 256 * 1024;
+
+/// Смещение «в конец файла» для `seek_write`: Windows понимает его как
+/// дозапись, и строки двух писателей не затирают друг друга.
+const APPEND: u64 = u64::MAX;
+
+/// Сколько строки ждут дела журнала в отдельном потоке (открыть файл,
+/// отложить его в `.1`), считая от начала дела. Обычно оно кончается за
+/// доли миллисекунды, и строка ложится уже в новый файл. Зависло — строки
+/// идут дальше без него (см. `Journal`).
+const CHORE_PATIENCE: Duration = Duration::from_millis(500);
+
+/// Журнал не открылся — следующая попытка не раньше чем через столько.
+const REOPEN_EVERY: Duration = Duration::from_secs(10);
+
+/// Журнал службы.
+///
+/// **Файл служба держит открытым** всё время работы, а не открывает на
+/// каждую строку. Каталог открыт пользователям на чтение, и раньше любой
+/// из них мог «ослепить» службу: открыть журнал, не разрешив другим
+/// запись, — и каждое следующее открытие службой не удавалось. Теперь
+/// ручка службы с правом записи уже открыта, и такой читатель не откроет
+/// файл сам: Windows не даёт запретить запись тому, кто уже пишет. Читать
+/// журнал можно, разрешая другим запись (так делают Блокнот, `type`,
+/// `Get-Content`). Ручка не бросается и при ошибке записи: ошибку может
+/// вызвать и пользователь (запереть файл, забить диск), а в промежутке без
+/// ручки он открыл бы журнал, не разрешив запись, и заглушил бы службу
+/// снова.
+///
+/// **Помешать писать в открытый файл всё же можно**: читатель вправе
+/// запереть его целиком (`LockFileEx`), и тогда каждая запись не удаётся.
+/// Так же — читатель, открывший файл раньше службы (между её остановкой и
+/// запуском) и не давший ей открыть его. Тогда строки идут в запасной
+/// журнал `LOG_SPARE`, закрытый от пользователей, а первая строка, легшая
+/// снова в `service.log`, говорит, с какого времени, почему и сколько их
+/// там. Промолчать служба так уже не может, но читатель без прав
+/// администратора тех строк не увидит.
+///
+/// **Отложить в `.1` можно помешать**, открыв журнал или `.1` без права
+/// удаления для других. Тогда журнал растёт до двух пределов, и с них
+/// старая половина убирается на месте (`Pages::trim`): больше `2 × limit`
+/// он не бывает, а последние строки остаются.
+///
+/// **Под замком журнала — только своя ручка**: запись, размер, обрезка.
+/// Всё, что открывает файлы по имени (открыть журнал, отложить его в
+/// `.1`), идёт в отдельном потоке (`Chore`): такой вызов может ждать
+/// чужого — читатель, взявший на файл oplock, вправе не отвечать на его
+/// снятие, — и ждал бы тогда весь журнал, а с ним каждый поток службы,
+/// пишущий строку. Начатое дело строки ждут не дольше `CHORE_PATIENCE`;
+/// пока оно не кончилось, нового не начинается, и журнал живёт без него.
+struct Journal {
+    dir: PathBuf,
+    pages: Mutex<Pages>,
+    /// Будит строки, ждущие конца дела (`Journal::await_chore`).
+    settled: Condvar,
+}
+
+/// Что журнал знает о своих файлах — под замком `Journal::pages`.
+struct Pages {
+    file: Option<std::fs::File>,
+    limit: u64,
+    /// Отложить журнал в `.1` не удалось: следующая попытка, когда он
+    /// дорастёт до этого размера. 0 — неудач не было.
+    retry_at: u64,
+    /// О том, что отложить не дают, уже сказано — до первой удачи.
+    stuck: bool,
+    /// Обрезать файл не удалось (его отобразил в память читатель): строки
+    /// пишутся с этого места поверх старых.
+    overwrite_at: Option<u64>,
+    /// Когда начато дело в отдельном потоке, если оно идёт.
+    chore: Option<Instant>,
+    /// Журнал не открылся: почему и когда пробовать снова.
+    unopened: Option<(String, Instant)>,
+    /// Строки идут в запасной журнал (см. `Diverted`).
+    diverted: Option<Diverted>,
+    spare: Option<std::fs::File>,
+    /// Запасной журнал — со своими правами (в службе).
+    private: bool,
+}
+
+/// Строки идут в запасной журнал: с какого времени, почему не в основной и
+/// сколько их легло туда или пропало совсем.
+struct Diverted {
+    since: String,
+    why: String,
+    spared: usize,
+    lost: usize,
+}
+
+impl Diverted {
+    fn note(&self, private: bool) -> String {
+        let mut note = format!(
+            "с {} строки сюда не ложились — {}; записано в {LOG_SPARE}: {}",
+            self.since, self.why, self.spared
+        );
+        if private && self.spared > 0 {
+            note.push_str(" (его читают только администраторы)");
+        }
+        if self.lost > 0 {
+            note.push_str(&format!("; потеряно: {}", self.lost));
+        }
+        note
+    }
+}
+
+/// Итог попытки отложить журнал в `.1`: удалась — новая ручка (или ошибка
+/// её открытия); нет — ошибка и держат ли открытым сам `.1`.
+type Moved = Result<std::io::Result<std::fs::File>, (std::io::Error, bool)>;
+
+/// Дело журнала в отдельном потоке (см. `Journal`).
+#[derive(Clone, Copy, Debug)]
+enum Chore {
+    Open,
+    MoveAside { size: u64 },
+}
+
+impl Journal {
+    fn new(dir: PathBuf, private: bool) -> Self {
+        Journal { dir, pages: Mutex::new(Pages::new(private)), settled: Condvar::new() }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Pages> {
+        self.pages.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(self: &Arc<Self>, line: &str) {
+        let mut pages = self.lock();
+        // Не больше двух дел на строку: открыть журнал и сразу отложить его.
+        for _ in 0..2 {
+            pages = self.await_chore(pages);
+            if pages.chore.is_some() {
+                break;
+            }
+            let Some(chore) = pages.due(Instant::now()) else { break };
+            drop(pages);
+            let journal = Arc::clone(self);
+            let started = std::thread::Builder::new().spawn(move || journal.run(chore)).is_ok();
+            pages = self.lock();
+            if !started {
+                pages.not_started(chore);
+                break;
+            }
+        }
+        pages = self.await_chore(pages);
+        pages.write(&self.dir, line);
+    }
+
+    /// Подождать идущее дело — но не дольше `CHORE_PATIENCE` от его начала.
+    fn await_chore<'a>(&self, pages: MutexGuard<'a, Pages>) -> MutexGuard<'a, Pages> {
+        let Some(since) = pages.chore else { return pages };
+        let left = CHORE_PATIENCE.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            return pages;
+        }
+        match self.settled.wait_timeout_while(pages, left, |pages| pages.chore == Some(since)) {
+            Ok((pages, _)) => pages,
+            Err(e) => e.into_inner().0,
+        }
+    }
+
+    /// Тело потока дела: файлы по имени — без замка, итог — под ним.
+    fn run(&self, chore: Chore) {
+        let path = self.dir.join(LOG_FILE);
+        match chore {
+            Chore::Open => {
+                let opened = open_journal(&path);
+                let mut pages = self.lock();
+                pages.opened(opened, REOPEN_EVERY);
+                pages.chore = None;
+            }
+            Chore::MoveAside { size } => {
+                let aside = self.dir.join(LOG_ASIDE);
+                // Своя ручка переименованию не мешает (она разрешает
+                // удаление) и после него смотрит на `.1`. Новый журнал
+                // заводит сама служба, и между переименованием и открытием
+                // его не займёт никто: создавать файлы в каталоге
+                // пользователи не могут. Переименование заменяет прежний `.1`.
+                let moved = match std::fs::rename(&path, &aside) {
+                    Ok(()) => Ok(open_journal(&path)),
+                    Err(e) => Err((e, held_open(&aside))),
+                };
+                let mut pages = self.lock();
+                pages.moved(&self.dir, size, moved);
+                pages.chore = None;
+            }
+        }
+        self.settled.notify_all();
+    }
+}
+
+impl Pages {
+    fn new(private: bool) -> Self {
+        Pages {
+            file: None,
+            limit: LOG_LIMIT,
+            retry_at: 0,
+            stuck: false,
+            overwrite_at: None,
+            chore: None,
+            unopened: None,
+            diverted: None,
+            spare: None,
+            private,
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match (self.overwrite_at, &self.file) {
+            (Some(at), _) => at,
+            (None, Some(file)) => file.metadata().map(|meta| meta.len()).unwrap_or(0),
+            (None, None) => 0,
+        }
+    }
+
+    /// Следующая попытка отложить журнал — но не позже двух пределов: там
+    /// старое убирается на месте.
+    fn next_try(&self, size: u64) -> u64 {
+        size.saturating_add(LOG_RETRY_STEP).min(self.limit.saturating_mul(2))
+    }
+
+    /// Какое дело пора начать; начатое отмечается здесь же.
+    fn due(&mut self, now: Instant) -> Option<Chore> {
+        if self.chore.is_some() {
+            return None;
+        }
+        let chore = match &self.file {
+            None if self.unopened.as_ref().is_some_and(|(_, at)| now < *at) => return None,
+            None => Chore::Open,
+            Some(_) => {
+                let size = self.size();
+                if size < self.limit || size < self.retry_at {
+                    return None;
+                }
+                Chore::MoveAside { size }
+            }
+        };
+        self.chore = Some(now);
+        Some(chore)
+    }
+
+    /// Поток для дела не завёлся — попробовать позже, как после неудачи.
+    fn not_started(&mut self, chore: Chore) {
+        self.chore = None;
+        match chore {
+            Chore::Open => {
+                self.unopened =
+                    Some(("не завёлся поток, открывающий журнал".to_owned(), Instant::now() + REOPEN_EVERY))
+            }
+            Chore::MoveAside { size } => self.retry_at = self.next_try(size),
+        }
+    }
+
+    /// Итог открытия; не открылся — следующая попытка через `again`.
+    fn opened(&mut self, opened: std::io::Result<std::fs::File>, again: Duration) {
+        match opened {
+            Ok(file) => {
+                self.file = Some(file);
+                self.unopened = None;
+                self.retry_at = 0;
+                self.overwrite_at = None;
+            }
+            Err(e) => self.unopened = Some((format!("журнал не открылся: {e}"), Instant::now() + again)),
+        }
+    }
+
+    /// Итог попытки отложить журнал в `.1` (см. `Moved`).
+    fn moved(&mut self, dir: &Path, size: u64, moved: Moved) {
+        match moved {
+            Ok(fresh) => {
+                // Писали поверх старых строк — хвост старых в `.1` лишний.
+                // Не обрежется (отображение ещё живо) — не беда.
+                if let (Some(at), Some(file)) = (self.overwrite_at, &self.file) {
+                    let _ = file.set_len(at);
+                }
+                self.file = None;
+                self.stuck = false;
+                // Не открылся новый — пробовать сразу со следующей строки:
+                // старый уже отложен, и ждать тут нечего.
+                self.opened(fresh, Duration::ZERO);
+            }
+            Err((e, aside_held)) => {
+                self.retry_at = self.next_try(size);
+                if !self.stuck {
+                    self.stuck = true;
+                    let whom = if aside_held { LOG_ASIDE } else { LOG_FILE };
+                    let note = format!(
+                        "журнал не отложен в {LOG_ASIDE}: {e}. {whom} держит открытым другая программа, \
+                         не разрешив удаление; пишу дальше, а с {} КБ старые строки буду убирать на месте",
+                        self.limit.saturating_mul(2) / 1024
+                    );
+                    self.write(dir, &stamped(&note));
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, dir: &Path, line: &str) {
+        let mut body = String::new();
+        if self.file.is_some() {
+            let size = self.size();
+            if size >= self.limit.saturating_mul(2) {
+                body.push_str(&stamped(&self.trim(size)));
+            }
+        }
+        body.push_str(line);
+        let mut text = String::new();
+        if let (Some(diverted), Some(_)) = (&self.diverted, &self.file) {
+            text.push_str(&stamped(&diverted.note(self.private)));
+        }
+        text.push_str(&body);
+        let outcome = match &self.file {
+            Some(file) => write_all_at(file, text.as_bytes(), self.overwrite_at.unwrap_or(APPEND))
+                .map_err(|e| format!("запись не удалась: {e}")),
+            None => Err(self
+                .unopened
+                .as_ref()
+                .map_or_else(|| "журнал ещё открывается".to_owned(), |(why, _)| why.clone())),
+        };
+        match outcome {
+            Ok(()) => {
+                if let Some(at) = &mut self.overwrite_at {
+                    *at += text.len() as u64;
+                }
+                self.diverted = None;
+            }
+            Err(why) => self.divert(dir, &body, why),
+        }
+    }
+
+    /// В основной журнал не пишется — строки в запасной.
+    fn divert(&mut self, dir: &Path, body: &str, why: String) {
+        let lines = body.matches('\n').count().max(1);
+        let mut text = String::new();
+        if self.diverted.is_none() {
+            text.push_str(&stamped(&format!("в {LOG_FILE} не пишется — {why}; строки идут сюда")));
+        }
+        text.push_str(body);
+        let spared = self.spare_put(dir, &text).is_ok();
+        let diverted = self.diverted.get_or_insert_with(|| Diverted { since: clock(), why, spared: 0, lost: 0 });
+        if spared {
+            diverted.spared += lines;
+        } else {
+            diverted.lost += lines;
+        }
+    }
+
+    fn spare_put(&mut self, dir: &Path, text: &str) -> std::io::Result<()> {
+        if self.spare.is_none() {
+            self.spare = Some(open_spare(&dir.join(LOG_SPARE), self.private)?);
+        }
+        let Some(spare) = &self.spare else { return Ok(()) };
+        // Предел и у запасного: дорос — начинается заново.
+        if spare.metadata().is_ok_and(|meta| meta.len() >= self.limit) {
+            spare.set_len(0)?;
+            let note = stamped("запасной журнал дорос до предела и начат заново");
+            write_all_at(spare, note.as_bytes(), APPEND)?;
+        }
+        write_all_at(spare, text.as_bytes(), APPEND)
+    }
+
+    /// Журнал дорос до двух пределов, а отложить его не дают: убрать
+    /// старую половину на месте — SYSTEM пишет в файл, даже если
+    /// переименовать его нельзя. Свои же строки читаются своей ручкой: по
+    /// имени файл здесь не открывается (см. `Journal`). Ответ — строка об
+    /// этом.
+    fn trim(&mut self, size: u64) -> String {
+        let Some(file) = &self.file else { return String::new() };
+        let keep = self.limit.min(size);
+        let mut tail = vec![0u8; keep as usize];
+        let (kept, unread) = match read_exact_at(file, &mut tail, size - keep) {
+            // С начала строки: первая в куске, скорее всего, разрезана.
+            Ok(()) => {
+                let start = tail.iter().position(|&b| b == b'\n').map_or(0, |at| at + 1);
+                (&tail[start..], String::new())
+            }
+            Err(e) => (&tail[..0], format!("; последние строки не прочитались ({e}) и тоже убраны")),
+        };
+        let cut = match file.set_len(0) {
+            Ok(()) => {
+                self.overwrite_at = None;
+                String::new()
+            }
+            Err(e) => {
+                // Обрезать нельзя (файл отображён в память у читателя) —
+                // пишем поверх с начала: размер так тоже не растёт.
+                self.overwrite_at = Some(0);
+                format!("; обрезать файл не вышло ({e}), строки идут поверх старых с начала")
+            }
+        };
+        let kept_len = kept.len() as u64;
+        let _ = write_all_at(file, kept, self.overwrite_at.unwrap_or(APPEND));
+        if let Some(at) = &mut self.overwrite_at {
+            *at = kept_len;
+        }
+        self.retry_at = self.next_try(kept_len);
+        format!(
+            "журнал дорос до {} КБ, а отложить его в {LOG_ASIDE} не дают: старые {} КБ убраны на месте, \
+             последние {} КБ оставлены{unread}{cut}",
+            self.limit.saturating_mul(2) / 1024,
+            (size - kept_len) / 1024,
+            kept_len / 1024
+        )
+    }
+}
+
+/// Записать всё по смещению (`APPEND` — в конец файла).
+fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !bytes.is_empty() {
+        let written = file.seek_write(bytes, offset)?;
+        if written == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[written..];
+        if offset != APPEND {
+            offset += written as u64;
+        }
+    }
+    Ok(())
+}
+
+/// Прочитать ровно `buf.len()` байт с места `offset`.
+fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let read = file.seek_read(buf, offset)?;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut std::mem::take(&mut buf)[read..];
+        offset += read as u64;
+    }
+    Ok(())
+}
+
+/// Открывает журнал службы — на всё время работы. Другим разрешено всё:
+/// читать, дописывать (это только SYSTEM и администраторам — так велит
+/// ACL каталога) и удалять. Последнее нужно самой службе: переименовать
+/// журнал, не закрывая своей ручки. Читать своей ручкой нужно для обрезки
+/// на месте (`Pages::trim`).
+fn open_journal(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    open_checked(path, options, false)
+}
+
+/// Открывает запасной журнал (`LOG_SPARE`). В службе — только свой: с
+/// защищёнными правами `SECRET_SDDL` и владельцем SYSTEM или
+/// администраторами; иной убирается и заводится заново. Читать его, пока
+/// служба пишет, могут администраторы; пользователи не открывают вовсе.
+fn open_spare(path: &Path, private: bool) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).share_mode(FILE_SHARE_READ);
+    if !private {
+        options.create(true);
+        return open_checked(path, options, false);
+    }
+    match create_private_shared(path, FILE_SHARE_READ) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        created => return created,
+    }
+    // Остался с прошлого раза.
+    let file = open_checked(path, options, false)?;
+    if owner_and_protection(file.as_raw_handle() as HANDLE) == Some((true, true)) {
+        return Ok(file);
+    }
+    drop(file);
+    std::fs::remove_file(path)?;
+    create_private_shared(path, FILE_SHARE_READ)
+}
+
+/// Держит ли кто-то `path` открытым, не разрешив удаление: тогда его не
+/// заменить переименованием. Нет файла — не держит.
+fn held_open(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .err()
+        .and_then(|e| e.raw_os_error())
+        == Some(ERROR_SHARING_VIOLATION as i32)
 }
 
 /// Имя временного файла рядом с `path`, своё у каждой записи.
@@ -523,17 +1105,24 @@ fn replace_file(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()>
 /// ссылкой на чужой файл, привёл бы её запись в системный файл. Такой
 /// журнал не открывается вовсе.
 pub fn open_log(path: &Path, truncate: bool) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
     let mut options = std::fs::OpenOptions::new();
     // Без усечения при открытии: усекать можно только после проверки, что
     // это наш файл, а не ссылка.
-    options.create(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    options.create(true);
     if truncate {
         options.write(true);
     } else {
         options.append(true);
     }
+    open_checked(path, options, truncate)
+}
+
+/// Открывает файл, не идя по ссылкам, и отказывается от ссылок (см.
+/// `open_log`). `truncate` — после проверки начать файл с нуля.
+fn open_checked(path: &Path, mut options: std::fs::OpenOptions, truncate: bool) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     let file = options.open(path)?;
     let info = file_info(file.as_raw_handle() as HANDLE).ok_or_else(std::io::Error::last_os_error)?;
     if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
@@ -794,12 +1383,21 @@ fn alone_from_json(text: &str) -> Option<Alone> {
 /// Не запоминаются и образы-однодневки: из временных каталогов
 /// (`temp_roots` — свои `%TEMP%`/`%TMP%` службы и `%SystemRoot%\Temp`, и
 /// `...\AppData\Local\Temp\...` любого пользователя) и сценарии сборки cargo
-/// (`...\target\<профиль>\build\<пакет>-<хеш>\build-script-*.exe`). Запрет на
+/// (`...\target\<профиль>\build\<пакет>-<хеш>\build-script-*.exe`) и его
+/// тестовые сборки (`...\target\<профиль>\deps\<имя>-<хеш>.exe`). Запрет на
 /// такой путь бесполезен — в следующий раз путь будет другим, — а запись о
 /// нём остаётся: к 28.11.2026 у одного правила `Code.exe` из 492 выученных
 /// образов 292 лежали в `Temp`, 51 — в `target`. Цена та же: такие потомки
 /// на время простоя службы остаются с домашним интернетом.
+///
+/// И не запоминаются программы, запущенные с сетевого пути: запрет на них
+/// служба не ставит — для этого ей пришлось бы открыть файл на чужом
+/// сервере от имени системы (см. `vpnsplit_net::netpath`). Здесь только
+/// проверка по строке: сюда приходят из потоков перехвата, ждать нельзя.
 pub fn worth_remembering(image: &Path, system_root: &Path, temp_roots: &[PathBuf]) -> bool {
+    if vpnsplit_net::netpath::is_network(image) {
+        return false;
+    }
     let parts = folded_parts(image);
     if within(&parts, &folded_parts(system_root)) {
         return false;
@@ -813,7 +1411,54 @@ pub fn worth_remembering(image: &Path, system_root: &Path, temp_roots: &[PathBuf
     if parts[..folders].windows(3).any(|w| w == ["appdata", "local", "temp"]) {
         return false;
     }
-    !is_build_script(&parts)
+    !is_build_script(&parts) && !is_test_build(&parts)
+}
+
+/// Тестовая сборка cargo: `…\target\<профиль>\deps\<имя>-<хеш>.exe`, где хеш
+/// — 16 шестнадцатеричных знаков. `cargo test` собирает такую программу на
+/// каждую правку с новым хешем в имени и запускает; под правилом на
+/// терминал или среду разработки каждая выучивалась бы заново, и список
+/// рос без предела. Части пути — тем же разбором, что у `is_build_script`:
+/// `deps` — каталог прямо над файлом, `target` — где-то выше.
+fn is_test_build(parts: &[String]) -> bool {
+    let Some((name, folders)) = parts.split_last() else { return false };
+    let Some((parent, above)) = folders.split_last() else { return false };
+    if parent != "deps" || !above.iter().any(|part| part == "target") {
+        return false;
+    }
+    let Some(stem) = name.strip_suffix(".exe") else { return false };
+    stem.rsplit_once('-')
+        .is_some_and(|(crate_name, hash)| {
+            !crate_name.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+/// Сколько программ помнить под одним правилом и всего (см. `room_for`).
+/// У браузера их две-три за всю жизнь правила, у терминала — десятки; сотни
+/// значат, что учится что-то пересобираемое, и каждый пересмотр запретов
+/// ставил бы на них фильтры.
+pub const LEARNED_PER_RULE: usize = 256;
+pub const LEARNED_TOTAL: usize = 1024;
+
+/// Почему новую программу не запомнить.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Full {
+    /// Под этим правилом их уже `LEARNED_PER_RULE`.
+    Rule,
+    /// Всего их уже `LEARNED_TOTAL`.
+    Total,
+}
+
+/// Есть ли место для ещё одной программы под правилом `rule`. Уже
+/// известные места не занимают — их здесь не спрашивают.
+pub fn room_for(learned: &Learned, rule: &str) -> Result<(), Full> {
+    if learned.get(rule).is_some_and(|images| images.len() >= LEARNED_PER_RULE) {
+        return Err(Full::Rule);
+    }
+    if learned.values().map(|images| images.len()).sum::<usize>() >= LEARNED_TOTAL {
+        return Err(Full::Total);
+    }
+    Ok(())
 }
 
 /// Сценарий сборки cargo: имя `build-script-*`, а выше по пути — каталог
@@ -870,6 +1515,12 @@ const SECRET_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 /// Создаёт новый файл сразу с правами `SECRET_SDDL`. Существующий файл не
 /// открывает: у того права уже есть, и они могут быть не те.
 fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    create_private_shared(path, 0)
+}
+
+/// То же, что `create_private`, но другим, кому права позволяют (SYSTEM и
+/// администраторам), открывать файл разрешено с `share`.
+fn create_private_shared(path: &Path, share: u32) -> std::io::Result<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
@@ -897,7 +1548,7 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
         CreateFileW(
             wide.as_ptr(),
             GENERIC_WRITE,
-            0,
+            share,
             &attributes,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
@@ -1257,7 +1908,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vpnsplit-store-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Store { dir, echo: false, protected: false, private: false, log_lock: std::sync::Arc::new(Mutex::new(())) }
+        Store::new(dir, false, false, false)
     }
 
     #[test]
@@ -1308,6 +1959,16 @@ mod tests {
     }
 
     #[test]
+    fn programs_from_other_computers_are_not_remembered() {
+        let root = Path::new(r"C:\Windows");
+        let worth = |image: &str| worth_remembering(Path::new(image), root, &[]);
+        assert!(!worth(r"\\server\share\app.exe"));
+        assert!(!worth(r"\\?\UNC\server\share\app.exe"));
+        assert!(!worth(r"\\server@SSL@443\DavWWWRoot\app.exe"));
+        assert!(worth(r"\\?\D:\Games\game.exe"));
+    }
+
+    #[test]
     fn programs_from_temporary_folders_are_not_remembered() {
         let root = Path::new(r"C:\Windows");
         let temps = [PathBuf::from(r"D:\Tmp\svc"), PathBuf::from(r"C:\Windows\Temp")];
@@ -1346,6 +2007,42 @@ mod tests {
         // Части пути сравниваются целиком.
         assert!(worth(r"G:\targets\debug\rebuild\build-script-build.exe"));
         assert!(worth(r"G:\src\x\target\debug\build\a-1\my-build-script-build.exe"));
+    }
+
+    #[test]
+    fn cargo_test_builds_are_not_remembered() {
+        let root = Path::new(r"C:\Windows");
+        let worth = |image: &str| worth_remembering(Path::new(image), root, &[]);
+        assert!(!worth(r"G:\src\vpnsplit\target\debug\deps\vpnsplit_svc-0123456789abcdef.exe"));
+        assert!(!worth(r"G:\src\x\TARGET\x86_64-pc-windows-msvc\Release\Deps\my-tool-FEDCBA9876543210.EXE"));
+        // Сама программа и похожие имена — настоящие.
+        assert!(worth(r"G:\src\vpnsplit\target\debug\vpnsplit-svc.exe"));
+        assert!(worth(r"G:\src\x\target\debug\deps\tool.exe"));
+        // Хеш не той длины или не шестнадцатеричный.
+        assert!(worth(r"G:\src\x\target\debug\deps\tool-0123.exe"));
+        assert!(worth(r"G:\src\x\target\debug\deps\tool-0123456789abcdeg.exe"));
+        assert!(worth(r"G:\src\x\target\debug\deps\-0123456789abcdef.exe"));
+        // `deps` не прямо над файлом или без `target` выше.
+        assert!(worth(r"G:\src\x\target\debug\deps\sub\tool-0123456789abcdef.exe"));
+        assert!(worth(r"G:\src\x\debug\deps\tool-0123456789abcdef.exe"));
+        assert!(worth(r"G:\src\x\target\debug\depsx\tool-0123456789abcdef.exe"));
+    }
+
+    #[test]
+    fn learned_programs_are_capped_per_rule_and_in_total() {
+        let image = |n: usize| LearnedImage::new(PathBuf::from(format!(r"C:\p\{n}.exe")), 1);
+        let mut learned = Learned::new();
+        assert_eq!(room_for(&learned, "a"), Ok(()));
+        let rule: std::collections::BTreeMap<String, LearnedImage> =
+            (0..LEARNED_PER_RULE).map(|n| (format!("{n}"), image(n))).collect();
+        learned.insert("a".to_owned(), rule);
+        assert_eq!(room_for(&learned, "a"), Err(Full::Rule));
+        assert_eq!(room_for(&learned, "b"), Ok(()));
+        for at in 1..LEARNED_TOTAL / LEARNED_PER_RULE {
+            let rule = (0..LEARNED_PER_RULE).map(|n| (format!("{n}"), image(n))).collect();
+            learned.insert(format!("r{at}"), rule);
+        }
+        assert_eq!(room_for(&learned, "b"), Err(Full::Total));
     }
 
     #[test]
@@ -1577,11 +2274,191 @@ mod tests {
         assert_eq!(old.len(), LOG_LIMIT);
         let fresh = std::fs::read_to_string(&log).unwrap();
         assert!(fresh.contains("строка после предела") && fresh.len() < 200, "{fresh}");
-        // Следующий переезд заменяет прежний `.1`, а не копит их.
+        // Следующий переезд заменяет прежний `.1`, а не копит их. Журнал у
+        // службы открыт, но дописать в него администратору это не мешает.
         std::fs::write(&log, vec![b'y'; LOG_LIMIT as usize]).unwrap();
         store.log("ещё");
         assert_eq!(std::fs::read(store.dir().join("service.log.1")).unwrap()[0], b'y');
-        let _ = std::fs::remove_dir_all(store.dir());
+        let fresh = std::fs::read_to_string(&log).unwrap();
+        assert!(fresh.ends_with("ещё\n") && fresh.len() < 200, "{fresh}");
+        let dir = store.dir().to_owned();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Открыть журнал, как открыл бы его посторонний читатель: только на
+    /// чтение и с теми разрешениями для других, что в `share`.
+    fn reader(path: &Path, share: u32) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(share).open(path)
+    }
+
+    #[test]
+    fn a_reader_cannot_silence_the_service_log() {
+        let store = scratch("silence");
+        let log = store.dir().join("service.log");
+        store.log("первая");
+        // Читатель, который не разрешает другим запись: раньше он глушил
+        // все следующие строки. Теперь он сам не откроет файл — служба уже
+        // пишет.
+        let jammer = reader(&log, FILE_SHARE_READ);
+        assert_eq!(jammer.as_ref().err().and_then(|e| e.raw_os_error()), Some(32), "{jammer:?}");
+        // Обычный читатель открывает и не мешает.
+        let polite = reader(&log, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).unwrap();
+        store.log("вторая");
+        drop(polite);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("первая") && text.contains("вторая"), "{text}");
+        let dir = store.dir().to_owned();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_log_that_cannot_move_aside_drops_its_oldest_half_in_place() {
+        let store = scratch("stuck");
+        store.journal.lock().limit = 1000;
+        let log = store.dir().join("service.log");
+        store.log("начало");
+        // Читатель не разрешает удаление: отложить журнал нельзя.
+        let holder = reader(&log, FILE_SHARE_READ | FILE_SHARE_WRITE).unwrap();
+        for n in 0..200 {
+            store.log(&format!("строка {n:03} {}", "x".repeat(70)));
+            // Больше двух пределов (и строки сверху) журнал не растёт.
+            assert!(std::fs::metadata(&log).unwrap().len() < 2000 + 400);
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("убраны на месте"), "{text}");
+        // Убрана только старая половина: последние строки на месте.
+        assert!(text.contains("строка 199") && text.contains("строка 195"), "{text}");
+        assert!(!text.contains("начало"), "{text}");
+        // Кто мешает, назван; о неудаче сказано не на каждой строке.
+        let failures = text.matches("журнал не отложен").count();
+        assert!(failures <= 1, "{text}");
+
+        // Читатель ушёл — журнал снова откладывается как обычно.
+        drop(holder);
+        for _ in 0..30 {
+            store.log(&"x".repeat(80));
+        }
+        assert!(std::fs::metadata(&log).unwrap().len() < 1000 + 200);
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("убраны на месте"));
+        let dir = store.dir().to_owned();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_held_aside_file_is_named_and_the_log_keeps_its_last_lines() {
+        let store = scratch("held-aside");
+        store.journal.lock().limit = 1000;
+        let aside = store.dir().join("service.log.1");
+        std::fs::write(&aside, "старый .1\n").unwrap();
+        // Держат `.1`, не разрешив удаление: заменить его переименованием
+        // нельзя.
+        let holder = reader(&aside, FILE_SHARE_READ | FILE_SHARE_WRITE).unwrap();
+        for n in 0..15 {
+            store.log(&format!("строка {n:02} {}", "x".repeat(80)));
+        }
+        let text = std::fs::read_to_string(store.dir().join("service.log")).unwrap();
+        assert!(text.contains("service.log.1 держит открытым другая программа"), "{text}");
+        assert!(text.contains("строка 14"), "{text}");
+        drop(holder);
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "старый .1\n");
+        let dir = store.dir().to_owned();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_locked_log_sends_lines_to_the_spare_and_says_so_afterwards() {
+        let store = scratch("locked");
+        let log = store.dir().join("service.log");
+        let spare = store.dir().join(LOG_SPARE);
+        store.log("до замка");
+        // Читатель запирает весь файл: каждая запись службы не удаётся.
+        let locker = reader(&log, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).unwrap();
+        locker.lock().unwrap();
+        store.log("под замком 1");
+        store.log("под замком 2");
+        // Ручка службы осталась при ней: заглушить журнал, пока он заперт,
+        // читатель без права записи для других тоже не может.
+        let jammer = reader(&log, FILE_SHARE_READ);
+        assert_eq!(jammer.as_ref().err().and_then(|e| e.raw_os_error()), Some(32), "{jammer:?}");
+        drop(locker);
+        store.log("после замка");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("до замка") && text.contains("после замка"), "{text}");
+        assert!(!text.contains("под замком"), "{text}");
+        assert!(text.contains(&format!("записано в {LOG_SPARE}: 2")), "{text}");
+        let spared = std::fs::read_to_string(&spare).unwrap();
+        assert!(spared.contains("под замком 1") && spared.contains("под замком 2"), "{spared}");
+        // О запасном сказано один раз, дальше — как обычно.
+        store.log("ещё");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.matches(LOG_SPARE).count(), 1, "{text}");
+        let dir = store.dir().to_owned();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stuck_chore_does_not_hold_up_the_log() {
+        let store = scratch("stuck-chore");
+        let spare = store.dir().join(LOG_SPARE);
+        // Как будто открытие журнала зависло давно: ждать его строки уже не
+        // должны, а нового дела, пока не кончилось это, не начинается.
+        let long_ago = Instant::now().checked_sub(CHORE_PATIENCE * 2).unwrap();
+        store.journal.lock().chore = Some(long_ago);
+        let started = Instant::now();
+        store.log("пока журнал не открыт");
+        assert!(started.elapsed() < CHORE_PATIENCE, "{:?}", started.elapsed());
+        let spared = std::fs::read_to_string(&spare).unwrap();
+        assert!(spared.contains("пока журнал не открыт"), "{spared}");
+        // Дело кончилось — журнал открывается, и первая же строка в нём
+        // говорит о запасном.
+        store.journal.lock().chore = None;
+        store.log("журнал открыт");
+        let text = std::fs::read_to_string(store.dir().join("service.log")).unwrap();
+        assert!(text.contains("журнал открыт") && text.contains(LOG_SPARE), "{text}");
+        let dir = store.dir().to_owned();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hush_lets_a_burst_through_and_counts_the_rest() {
+        let start = Instant::now();
+        let every = Duration::from_secs(60);
+        let mut hush = Hush::new(2, every);
+        assert_eq!(hush.allow(start), Some(0));
+        assert_eq!(hush.allow(start), Some(0));
+        for _ in 0..7 {
+            assert_eq!(hush.allow(start + Duration::from_secs(30)), None);
+        }
+        // Срок прошёл — первая же строка говорит о промолчанных.
+        assert_eq!(hush.allow(start + every), Some(7));
+        assert_eq!(hush.allow(start + every), Some(0));
+        assert_eq!(hush.allow(start + every), None);
+        assert_eq!(hush.allow(start + every * 3), Some(1));
+        assert_eq!(unsaid_note(0), "");
+        assert!(unsaid_note(7).contains('7'));
+    }
+
+    #[test]
+    fn limited_lines_do_not_flood_the_log() {
+        let store = scratch("limited");
+        for n in 0..50 {
+            store.log_limited("тест", || format!("отказ {n}"));
+        }
+        // Другой род строк считается отдельно.
+        store.log_limited("другое", || "другая строка".to_owned());
+        let text = std::fs::read_to_string(store.dir().join("service.log")).unwrap();
+        assert_eq!(text.matches("отказ ").count(), USER_LINES_BURST as usize, "{text}");
+        assert!(text.contains("другая строка"), "{text}");
+        let dir = store.dir().to_owned();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

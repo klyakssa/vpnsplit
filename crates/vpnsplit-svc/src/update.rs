@@ -36,7 +36,7 @@ use crate::update_key::MODULUS;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vpnsplit_core::{UpdateState, BUILD};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::Networking::WinHttp::{
@@ -89,6 +89,13 @@ const MANIFEST_LIMIT: usize = 16 * 1024;
 const SIGNATURE_LIMIT: usize = 4 * 1024;
 const SETUP_LIMIT: usize = 64 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Общий срок одной проверки: описание, подпись и установщик вместе. Сроки
+/// WinHTTP ограничивают только каждое ожидание по отдельности, и сервер,
+/// который отдаёт по байту чуть чаще раза в минуту, держал бы поток
+/// обновлений сутками. 15 минут — это 64 МБ при 75 КБ/с; установщик в
+/// разы меньше.
+const CHECK_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 /// Описание выпуска.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -239,9 +246,20 @@ impl Drop for Net {
     }
 }
 
+/// Вышел ли срок проверки, и что тогда сказать.
+fn overdue(name: &str, deadline: Instant, now: Instant) -> Option<String> {
+    (now >= deadline).then(|| {
+        format!("{name}: скачивание не уложилось в {} мин — брошено", CHECK_LIMIT.as_secs() / 60)
+    })
+}
+
 /// Скачивает файл выпуска. Только HTTPS; перенаправления GitHub (на его
-/// хранилище) WinHTTP проходит сам и с HTTPS на HTTP не уходит.
-fn fetch(name: &str, limit: usize) -> Result<Vec<u8>, String> {
+/// хранилище) WinHTTP проходит сам и с HTTPS на HTTP не уходит. Не позже
+/// `deadline` (с точностью до одного ожидания WinHTTP, не больше минуты).
+fn fetch(name: &str, limit: usize, deadline: Instant) -> Result<Vec<u8>, String> {
+    if let Some(late) = overdue(name, deadline, Instant::now()) {
+        return Err(late);
+    }
     let failed = |what: &str| format!("{name}: {what} ({})", std::io::Error::last_os_error());
     unsafe {
         let session = Net(WinHttpOpen(
@@ -303,6 +321,9 @@ fn fetch(name: &str, limit: usize) -> Result<Vec<u8>, String> {
             body.extend_from_slice(&chunk[..got as usize]);
             if body.len() > limit {
                 return Err(format!("{name}: файл больше, чем бывает ({limit} байт)"));
+            }
+            if let Some(late) = overdue(name, deadline, Instant::now()) {
+                return Err(late);
             }
         }
     }
@@ -437,7 +458,8 @@ pub fn set_auto(store: &Store, on: bool, who: &str) -> Result<(), String> {
     } else {
         ""
     };
-    store.log(&format!("обновления: автоматические {what}{lock}; выбрал {who}"));
+    // Выбор шлёт любой вошедший, и сколько угодно раз.
+    store.log_limited("автообновление", || format!("обновления: автоматические {what}{lock}; выбрал {who}"));
     Ok(())
 }
 
@@ -530,8 +552,9 @@ fn newer(build: u64) -> bool {
 /// нашёлся и установщик запущен. `asked` — проверку попросил человек: ему
 /// ставится и сборка, которая однажды уже не встала.
 fn check(store: &Store, dir: &Path, asked: bool) -> Result<bool, String> {
-    let manifest = fetch(MANIFEST, MANIFEST_LIMIT)?;
-    let signature = fetch(SIGNATURE, SIGNATURE_LIMIT)?;
+    let deadline = Instant::now() + CHECK_LIMIT;
+    let manifest = fetch(MANIFEST, MANIFEST_LIMIT, deadline)?;
+    let signature = fetch(SIGNATURE, SIGNATURE_LIMIT, deadline)?;
     if !verify(&manifest, &signature, MODULUS) {
         return Err("подпись выпуска не сходится — он не от автора программы, не ставлю".to_owned());
     }
@@ -559,7 +582,7 @@ fn check(store: &Store, dir: &Path, asked: bool) -> Result<bool, String> {
         "обновления: есть сборка {} (версия {}), у нас {BUILD} — скачиваю",
         release.build, release.version
     ));
-    let setup = fetch(SETUP, SETUP_LIMIT)?;
+    let setup = fetch(SETUP, SETUP_LIMIT, deadline)?;
     if setup.len() != release.size || sha256(&setup) != Some(release.sha256) {
         return Err("скачанный установщик не тот, что описан в выпуске, — не ставлю".to_owned());
     }
@@ -629,8 +652,9 @@ pub fn command(first: Option<&String>, second: Option<&String>, third: Option<&S
         }
         // Спросить GitHub прямо сейчас, ничего не ставя.
         (Some("look"), ..) => {
-            let manifest = fetch(MANIFEST, MANIFEST_LIMIT)?;
-            let signature = fetch(SIGNATURE, SIGNATURE_LIMIT)?;
+            let deadline = Instant::now() + CHECK_LIMIT;
+            let manifest = fetch(MANIFEST, MANIFEST_LIMIT, deadline)?;
+            let signature = fetch(SIGNATURE, SIGNATURE_LIMIT, deadline)?;
             let good = !MODULUS.is_empty() && verify(&manifest, &signature, MODULUS);
             let release = Manifest::parse(&manifest)?;
             println!(
@@ -651,6 +675,14 @@ pub fn command(first: Option<&String>, second: Option<&String>, third: Option<&S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_past_its_deadline_is_dropped() {
+        let now = Instant::now();
+        assert_eq!(overdue(SETUP, now + Duration::from_secs(1), now), None);
+        let late = overdue(SETUP, now, now).unwrap();
+        assert!(late.starts_with(SETUP) && late.contains("15 мин"), "{late}");
+    }
 
     const SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 

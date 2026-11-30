@@ -27,7 +27,24 @@ const DETAILED: usize = 30;
 /// доли миллисекунды после того, как приложение его заказало.
 const FRESH: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Пробы — по одной за раз. Обе заводят сеанс под одним именем
+/// (`etw::DNS_SESSION`), а заводящий сеанс закрывает прежний с тем же
+/// именем как осиротевший: вторая проба молча оставляла первую без событий.
+static PROBING: Mutex<()> = Mutex::new(());
+
+/// Занять пробу или отказать: ждать минуту чужой пробы клиенту незачем.
+fn one_at_a_time() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    match PROBING.try_lock() {
+        Ok(held) => Ok(held),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            Err("другая проба DNS уже идёт — подожди, пока она кончится".to_owned())
+        }
+    }
+}
+
 pub fn run(store: &Store, seconds: u32) -> Result<(), String> {
+    let _one = one_at_a_time()?;
     let seen: Arc<Mutex<HashMap<(u32, u16), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let names: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -114,6 +131,7 @@ pub fn run(store: &Store, seconds: u32) -> Result<(), String> {
 /// порту 53. Для каждого запроса на проводе смотрим, была ли привязка, и
 /// насколько раньше. Положительная разница — привязка успела.
 pub fn race(store: &Store, seconds: u32) -> Result<(), String> {
+    let _one = one_at_a_time()?;
     use std::time::Instant;
 
     let asked: Arc<Mutex<HashMap<String, (u32, Instant)>>> = Arc::new(Mutex::new(HashMap::new()));
