@@ -12,6 +12,11 @@ use vpnsplit_core::hook::{DLL_NAME, DNS_ENV, IFINDEX_ENV, LOG_ENV};
 use vpnsplit_core::{Request, Response, TunnelInfo, TunnelState};
 use vpnsplit_net::iface;
 
+/// Сколько лончер ждёт ответа службы о туннеле. Служба отвечает на это за
+/// доли секунды; дольше — значит, она зависла, и ждать её дальше хуже, чем
+/// найти туннель самому.
+const SERVICE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
@@ -107,7 +112,7 @@ fn choose_tunnel(filter: Option<&str>) -> Result<TunnelInfo, String> {
         info.dns = service_dns(info.index);
         return Ok(info);
     }
-    match vpnsplit_net::pipe::request(&Request::GetStatus) {
+    match vpnsplit_net::pipe::request_within(&Request::GetStatus, SERVICE_PATIENCE) {
         Ok(Response::Status(status)) => match status.tunnel {
             TunnelState::Up(info) => Ok(info),
             TunnelState::Down => Err(
@@ -117,8 +122,10 @@ fn choose_tunnel(filter: Option<&str>) -> Result<TunnelInfo, String> {
             ),
         },
         Ok(other) => Err(format!("служба ответила неожиданно: {other:?}")),
-        Err(_) => {
-            eprintln!("служба vpnsplit не отвечает — ищу туннель сам");
+        // Не ответила в срок — то же, что «службы нет»: лончер не должен
+        // висеть невидимым процессом за ярлыком из-за зависшей службы.
+        Err(e) => {
+            eprintln!("служба vpnsplit не отвечает ({e}) — ищу туннель сам");
             iface::find_tunnel(None).map(|a| a.to_info())
         }
     }
@@ -127,7 +134,7 @@ fn choose_tunnel(filter: Option<&str>) -> Result<TunnelInfo, String> {
 /// DNS, который служба знает для туннеля с этим индексом. Пусто — служба
 /// не ответила или туннель у неё другой.
 fn service_dns(index: u32) -> Vec<Ipv4Addr> {
-    match vpnsplit_net::pipe::request(&Request::GetStatus) {
+    match vpnsplit_net::pipe::request_within(&Request::GetStatus, SERVICE_PATIENCE) {
         Ok(Response::Status(status)) => match status.tunnel {
             TunnelState::Up(info) if info.index == index => info.dns,
             _ => Vec::new(),

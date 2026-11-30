@@ -21,6 +21,7 @@
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use vpnsplit_core::hook::{status, INIT_EXPORT, READY_EXPORT};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -35,7 +36,11 @@ use windows_sys::Win32::System::Threading::{
     CreateRemoteThread, GetExitCodeThread, IsWow64Process, WaitForSingleObject,
 };
 
-const REMOTE_TIMEOUT_MS: u32 = 15_000;
+/// Срок внедрения у лончера: оба удалённых потока (LoadLibraryW и init)
+/// вместе. Лончер внедряет один раз, и подождать ему не жалко: приложение
+/// всё равно стоит, пока хуков нет. Тот же срок у hook.dll для потомков
+/// (`CHILD_INJECT_LIMIT`).
+pub const LAUNCH_LIMIT: Duration = Duration::from_secs(15);
 
 /// Почему DLL не встала. Отдельные варианты нужны, чтобы вызывающий мог
 /// по-разному реагировать: лончер убивает процесс, hook.dll только пишет в лог.
@@ -48,7 +53,11 @@ pub enum InjectError {
     /// DLL не появилась в процессе. Типично для песочницы с урезанным токеном.
     NotLoaded,
     /// Удалённый поток не завершился вовремя — он, возможно, ещё работает.
-    Timeout,
+    /// Внутри — общий срок внедрения.
+    Timeout(Duration),
+    /// Общий срок внедрения вышел раньше, чем дошло до удалённого потока
+    /// (init после долгого LoadLibraryW): поток не запускался вовсе.
+    Expired(Duration),
     /// Дождаться удалённого потока не удалось (WAIT_FAILED и т. п.), код —
     /// GetLastError. Как и при Timeout, поток, возможно, ещё работает.
     WaitFailed(u32),
@@ -66,8 +75,11 @@ impl std::fmt::Display for InjectError {
             InjectError::NotLoaded => {
                 write!(f, "DLL не загрузилась в процесс (песочница или нет прав на чтение файла)")
             }
-            InjectError::Timeout => {
-                write!(f, "удалённый поток не завершился за {} с", REMOTE_TIMEOUT_MS / 1000)
+            InjectError::Timeout(limit) => {
+                write!(f, "удалённый поток не завершился в срок внедрения ({} с)", limit.as_secs_f32())
+            }
+            InjectError::Expired(limit) => {
+                write!(f, "срок внедрения ({} с) вышел до запуска удалённого потока", limit.as_secs_f32())
             }
             InjectError::WaitFailed(code) => {
                 write!(f, "ожидание удалённого потока не удалось (код {code})")
@@ -104,16 +116,24 @@ pub fn is_wow64(process: HANDLE) -> bool {
 }
 
 /// Внедряет DLL и запускает в ней инициализацию с указанным индексом
-/// интерфейса.
+/// интерфейса. Срок — `LAUNCH_LIMIT` на всё вместе.
 pub fn inject(process: HANDLE, dll: &Path, ifindex: u32) -> Result<(), InjectError> {
+    inject_within(process, dll, ifindex, LAUNCH_LIMIT)
+}
+
+/// Как `inject`, но оба удалённых потока вместе — не дольше `limit`. Срок
+/// общий, а не на каждый шаг: вызывающий (hook.dll в `CreateProcess`
+/// чужой программы) ждёт всё внедрение целиком.
+pub fn inject_within(process: HANDLE, dll: &Path, ifindex: u32, limit: Duration) -> Result<(), InjectError> {
     if is_wow64(process) {
         return Err(InjectError::Wow64);
     }
-    load_library_remote(process, dll)?;
+    let deadline = Deadline { at: Instant::now() + limit, limit };
+    load_library_remote(process, dll, deadline)?;
     let base = find_remote_module(process, dll)? as usize;
     let rva = find_export(|rva, buf| read_remote(process, base, rva, buf), INIT_EXPORT)
         .ok_or(InjectError::NoExport)?;
-    let code = run_remote(process, base + rva, ifindex as usize as *const c_void)?;
+    let code = run_remote(process, base + rva, ifindex as usize as *const c_void, deadline)?;
     if code != status::OK {
         return Err(InjectError::Init(code));
     }
@@ -160,7 +180,7 @@ pub fn readiness(process: HANDLE, dll: &Path) -> Readiness {
 
 /// Адрес LoadLibraryW совпадает с нашим: kernel32 грузится по одному адресу
 /// во все 64-битные процессы в пределах одной загрузки системы.
-fn load_library_remote(process: HANDLE, dll: &Path) -> Result<(), InjectError> {
+fn load_library_remote(process: HANDLE, dll: &Path, deadline: Deadline) -> Result<(), InjectError> {
     let path = wide(dll.as_os_str());
     let bytes = path.len() * 2;
 
@@ -181,7 +201,7 @@ fn load_library_remote(process: HANDLE, dll: &Path) -> Result<(), InjectError> {
         let kernel32 = unsafe { GetModuleHandleW(wide("kernel32.dll".as_ref()).as_ptr()) };
         let load_library = unsafe { GetProcAddress(kernel32, c"LoadLibraryW".as_ptr() as *const u8) }
             .ok_or(InjectError::Os { what: "GetProcAddress(LoadLibraryW)", code: 0 })?;
-        run_remote(process, load_library as usize, remote)?;
+        run_remote(process, load_library as usize, remote, deadline)?;
         Ok(())
     })();
 
@@ -189,13 +209,36 @@ fn load_library_remote(process: HANDLE, dll: &Path) -> Result<(), InjectError> {
     // строку пути (её не копируют). Освободить её сейчас — значит подсунуть
     // чужому процессу освобождённую страницу. Пусть лучше останутся лишние
     // несколько сотен байт.
-    if !matches!(result, Err(InjectError::Timeout | InjectError::WaitFailed(_))) {
+    if !matches!(result, Err(InjectError::Timeout(_) | InjectError::WaitFailed(_))) {
         unsafe { VirtualFreeEx(process, remote, 0, MEM_RELEASE) };
     }
     result
 }
 
-fn run_remote(process: HANDLE, start: usize, param: *const c_void) -> Result<u32, InjectError> {
+/// Общий срок внедрения: когда он выходит и каким был.
+#[derive(Clone, Copy)]
+struct Deadline {
+    at: Instant,
+    limit: Duration,
+}
+
+impl Deadline {
+    /// Сколько миллисекунд ещё можно ждать; `None` — срок вышел. Тогда
+    /// удалённый поток не запускается вовсе: ждать его ответа всё равно
+    /// нельзя, а init, отработавший в потомке, которого уже отпустили без
+    /// хуков, ставил бы их посреди его работы.
+    fn millis_left(self, now: Instant) -> Option<u32> {
+        let left = self.at.saturating_duration_since(now);
+        // INFINITE (u32::MAX) значило бы «без срока» — этого здесь не бывает.
+        (!left.is_zero()).then(|| left.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32)
+    }
+}
+
+fn run_remote(process: HANDLE, start: usize, param: *const c_void, deadline: Deadline) -> Result<u32, InjectError> {
+    // Срок — до создания потока: вышел — потока нет, и ждать нечего.
+    let Some(wait) = deadline.millis_left(Instant::now()) else {
+        return Err(InjectError::Expired(deadline.limit));
+    };
     let routine: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { std::mem::transmute(start) };
     let thread = unsafe {
         CreateRemoteThread(process, std::ptr::null(), 0, Some(routine), param, 0, std::ptr::null_mut())
@@ -204,9 +247,9 @@ fn run_remote(process: HANDLE, start: usize, param: *const c_void) -> Result<u32
         return Err(last_error("CreateRemoteThread"));
     }
     let thread = Handle(thread);
-    match unsafe { WaitForSingleObject(thread.0, REMOTE_TIMEOUT_MS) } {
+    match unsafe { WaitForSingleObject(thread.0, wait) } {
         WAIT_OBJECT_0 => {}
-        WAIT_TIMEOUT => return Err(InjectError::Timeout),
+        WAIT_TIMEOUT => return Err(InjectError::Timeout(deadline.limit)),
         _ => return Err(InjectError::WaitFailed(unsafe { GetLastError() })),
     }
     let mut code = 0u32;
@@ -400,6 +443,39 @@ mod tests {
             }
             None => false,
         }
+    }
+
+    #[test]
+    fn the_deadline_is_shared_by_both_steps() {
+        let now = Instant::now();
+        let deadline = Deadline { at: now + Duration::from_secs(5), limit: Duration::from_secs(5) };
+        assert_eq!(deadline.millis_left(now), Some(5_000));
+        // Первый шаг съел три секунды — второму остаётся две.
+        assert_eq!(deadline.millis_left(now + Duration::from_secs(3)), Some(2_000));
+        // Меньше миллисекунды — ещё не «вышел» и не «ждать ноль».
+        assert_eq!(deadline.millis_left(now + Duration::from_micros(4_999_500)), Some(1));
+        // Срок вышел — второго потока не будет вовсе.
+        assert_eq!(deadline.millis_left(now + Duration::from_secs(5)), None);
+        assert_eq!(deadline.millis_left(now + Duration::from_secs(9)), None);
+        let long = Deadline { at: now + Duration::from_secs(10_000_000), limit: Duration::ZERO };
+        assert!(long.millis_left(now).is_some_and(|millis| millis < u32::MAX));
+        assert!(InjectError::Timeout(Duration::from_secs(5)).to_string().contains("5 с"));
+        assert!(InjectError::Expired(Duration::from_secs(15)).to_string().contains("15 с"));
+    }
+
+    /// Срок вышел до шага — удалённый поток не создаётся. Проверяется на
+    /// своём процессе: созданный поток упал бы здесь же, в `never`.
+    #[test]
+    fn an_expired_deadline_starts_no_remote_thread() {
+        unsafe extern "system" fn never(_: *mut c_void) -> u32 {
+            panic!("поток после срока запускаться не должен");
+        }
+        let past = Instant::now() - Duration::from_millis(1);
+        let deadline = Deadline { at: past, limit: Duration::from_secs(15) };
+        let process = unsafe { GetCurrentProcess() };
+        let start = never as unsafe extern "system" fn(*mut c_void) -> u32 as usize;
+        let outcome = run_remote(process, start, std::ptr::null(), deadline);
+        assert!(matches!(outcome, Err(InjectError::Expired(limit)) if limit == Duration::from_secs(15)));
     }
 
     #[test]
