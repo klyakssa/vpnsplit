@@ -9,7 +9,7 @@ use crate::list;
 use crate::svc::{self, Reply, Target};
 use crate::tray::{self, Tray};
 use crate::win::{self, rgb, scale, wide};
-use crate::{apps, ask};
+use crate::ask;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -89,6 +89,8 @@ const ID_SET_AUTO_UPDATE: u32 = 4801;
 const ID_SET_CHECK_UPDATE: u32 = 4802;
 /// Подсказка, пока «Настройки…» ждут ответа службы.
 const SETTINGS_WAIT: &str = "спрашиваю службу о настройках…";
+/// Подсказка, пока собирается меню «Из Store…».
+const STORE_WAIT: &str = "ищу приложения из Store…";
 /// Длиннее этого строка меню «Настройки…» не бывает: причина неудачной
 /// проверки — текст WinHTTP или системы, и он растянул бы меню шире экрана.
 const MENU_LINE_LIMIT: usize = 110;
@@ -214,15 +216,27 @@ pub struct App {
     settings_wanted: Option<u64>,
     /// Сколько раз нажимали «Настройки…» — отсюда номера в `settings_wanted`.
     settings_asked: u64,
+    /// Нажали «Из Store…»: меню откроется, когда рабочий поток соберёт
+    /// установленное и запущенное. Номер нажатия — как у `settings_wanted`.
+    store_wanted: Option<u64>,
+    /// Сколько раз нажимали «Из Store…».
+    store_asked: u64,
     /// Строка под состоянием туннеля: что со своим подключением. Видна,
     /// только когда конфиг задан.
     vpn_note: HWND,
     tray: Tray,
     /// Значок самого окна — та же точка, что в трее, только крупнее.
     win_icon: HICON,
+    /// Какая точка сейчас на значке окна: та же — значок не пересоздаётся.
+    win_dot: Option<Dot>,
+    /// Что написано в строке состояния: тот же текст заново не ставится.
+    status_text: String,
     /// Отвечает ли служба. Пока не отвечает, о туннеле мы ничего не знаем —
     /// и показывать «туннель не поднят» было бы прямой ложью.
     linked: bool,
+    /// О связи уже сообщали хоть раз. До этого и первое «связи нет» —
+    /// новость: по нему окно говорит, что пробует снова.
+    link_known: bool,
     tunnel: TunnelState,
     /// Стоят ли запреты kill-switch. Спрашивается у службы при каждом
     /// изменении туннеля: само событие о туннеле этого не несёт.
@@ -232,6 +246,8 @@ pub struct App {
     divert: bool,
     /// Почему перехват не поднялся — словами службы.
     divert_error: Option<String>,
+    /// Перехват недавно сломался и перезапущен — словами службы.
+    divert_restarted: Option<String>,
     /// Правила пути B, под которыми прямо сейчас есть хоть один процесс.
     /// Поднятый перехват этого не обещает: программу могли запустить
     /// раньше правила или раньше службы, значок-запускатель мог лишь
@@ -330,6 +346,10 @@ pub struct Shell {
     offer: Cell<bool>,
     /// Окно уничтожено: отложенное уже некому показывать.
     gone: Cell<bool>,
+    /// Отложенного набралось больше `LATER_LIMIT`, и оно выброшено: когда
+    /// очередь разберётся, подписаться заново и перечитать у службы список
+    /// и состояние (`App::resync`).
+    resync: Cell<bool>,
     /// То же, что `App::newest_policy`.
     newest_policy: Rc<RefCell<Option<Policy>>>,
 }
@@ -340,6 +360,77 @@ enum Later {
     Reply(Box<Reply>),
     Link(bool),
     Exit,
+}
+
+/// Больше скольких отложенных сообщений не держать. Вопрос или меню могут
+/// провисеть открытыми часы (и открываются сами: вопрос о переводе,
+/// сообщение об ошибке), а события службы идут всё это время; без предела
+/// очередь росла бы, а потом разбиралась подряд, замораживая окно.
+const LATER_LIMIT: usize = 1024;
+
+/// Ответ о состоянии службы — полный снимок: из нескольких отложенных
+/// нужен только последний.
+fn is_state(reply: &Reply) -> bool {
+    matches!(reply, Reply::State(_) | Reply::SettingsState(..))
+}
+
+/// Отложить пришедшее, сливая то, что повторяет уже отложенное:
+/// - подряд идущие сообщения о связи сводятся к «связь терялась» (если
+///   терялась) и «связь есть» (если она есть в конце): потеря сбрасывает
+///   устаревшее, а каждое «есть» означает новую подписку со снимком;
+/// - ответ о состоянии заменяет прежний отложенный (номер нажатия
+///   «Настроек…» у прежнего сохраняется: по нему снимается ожидание меню).
+///
+/// Истина — очередь переполнилась и выброшена; в ней остались только
+/// «связь терялась» и «выход», если они были. Тогда, разобрав очередь, надо
+/// подписаться заново (снимок туннеля и процессов) и перечитать у службы
+/// список и состояние.
+fn queue(later: &mut VecDeque<Later>, item: Later) -> bool {
+    match item {
+        Later::Link(linked) => {
+            let mut lost = !linked;
+            while let Some(Later::Link(previous)) = later.back() {
+                lost |= !*previous;
+                later.pop_back();
+            }
+            if lost {
+                later.push_back(Later::Link(false));
+            }
+            if linked {
+                later.push_back(Later::Link(true));
+            }
+        }
+        Later::Reply(reply) if is_state(&reply) => {
+            let older = later
+                .iter()
+                .position(|queued| matches!(queued, Later::Reply(queued) if is_state(queued)))
+                .and_then(|at| later.remove(at));
+            let reply = match (older, *reply) {
+                (Some(Later::Reply(older)), Reply::State(status)) => match *older {
+                    Reply::SettingsState(asked, _) => Reply::SettingsState(asked, status),
+                    _ => Reply::State(status),
+                },
+                (_, newer) => newer,
+            };
+            later.push_back(Later::Reply(Box::new(reply)));
+        }
+        other => later.push_back(other),
+    }
+    if later.len() <= LATER_LIMIT {
+        return false;
+    }
+    let lost = later.iter().any(|queued| matches!(queued, Later::Link(false)));
+    let exit = later.iter().any(|queued| matches!(queued, Later::Exit));
+    later.clear();
+    // «Связь есть» не оставляем: снимок, который шёл за ним, выброшен, а
+    // новая подписка пришлёт и «есть», и снимок.
+    if lost {
+        later.push_back(Later::Link(false));
+    }
+    if exit {
+        later.push_back(Later::Exit);
+    }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -371,6 +462,7 @@ impl Shell {
             dpi: Cell::new(None),
             offer: Cell::new(false),
             gone: Cell::new(false),
+            resync: Cell::new(false),
             newest_policy,
         })
     }
@@ -385,7 +477,13 @@ impl Shell {
     }
 
     fn postpone(&self, later: Later) {
-        self.later.borrow_mut().push_back(later);
+        // Подписываться заново здесь рано: вопрос ещё открыт, и «связь
+        // есть» новой подписки со снимком встали бы в ту же очередь, а
+        // следующее переполнение выбросило бы и их. Подписка — в
+        // `App::resync`, когда очередь уже разобрана.
+        if queue(&mut self.later.borrow_mut(), later) {
+            self.resync.set(true);
+        }
     }
 
     /// Разобрать отложенное. Зовётся, когда обработчик верхнего уровня
@@ -435,6 +533,10 @@ impl Shell {
             let next = self.later.borrow_mut().pop_front();
             match next {
                 Some(later) => app.run_later(later),
+                // Перечитать — после всего отложенного: оставшееся в
+                // очереди «связь терялась» иначе сбросило бы то, что
+                // перечитали.
+                None if self.resync.replace(false) => app.resync(),
                 None => return,
             }
         }
@@ -477,14 +579,20 @@ impl App {
             service_build: 0,
             settings_wanted: None,
             settings_asked: 0,
+            store_wanted: None,
+            store_asked: 0,
             vpn_note: std::ptr::null_mut(),
             tray: Tray::new(std::ptr::null_mut()),
             win_icon: std::ptr::null_mut(),
+            win_dot: None,
+            status_text: String::new(),
             linked: false,
+            link_known: false,
             tunnel: TunnelState::Down,
             killswitch: false,
             divert: false,
             divert_error: None,
+            divert_restarted: None,
             supervised: Vec::new(),
             policy: Policy::default(),
             processes: HashMap::new(),
@@ -527,14 +635,34 @@ impl App {
                 // другое меню или вопрос. Меню «Настроек…» выскочило бы
                 // после него ни с того ни с сего: состояние берём, меню не
                 // открываем.
-                if matches!(*reply, Reply::SettingsState(..)) {
-                    self.drop_settings_wait();
+                // То же с меню «Из Store…».
+                match *reply {
+                    Reply::SettingsState(..) => self.drop_settings_wait(),
+                    Reply::Store { .. } => self.drop_store_wait(),
+                    _ => {}
                 }
                 self.on_reply(*reply)
             }
             Later::Link(linked) => self.on_link(linked),
             Later::Exit => self.leaving = true,
         }
+    }
+
+    /// Отложенное выброшено по пределу (`queue`): что в нём было, неизвестно.
+    /// Зовётся, когда очередь разобрана, — тогда «связь есть» и снимок новой
+    /// подписки (`svc::resubscribe`) придут уже не в очередь и выброшены не
+    /// будут. По «связь есть» `on_link` перечитает список и состояние, а
+    /// снимок заменит туннель и процессы. Меню, которых ждали, уже не
+    /// откроются: их ответы могли быть среди выброшенного.
+    ///
+    /// Подписка — и при `!self.linked`: выброшенным могло быть единственное
+    /// «связь есть» после оставшегося «связь терялась», а поток подписки
+    /// второй раз его не пошлёт, пока не переподпишется. Если службы
+    /// действительно нет, просьба ничего не стоит.
+    fn resync(&mut self) {
+        self.drop_settings_wait();
+        self.drop_store_wait();
+        svc::resubscribe();
     }
 
     /// Взять список правил, пришедший, пока обработчик ждал человека.
@@ -988,13 +1116,29 @@ impl App {
                  поднят — эти приложения идут мимо VPN. {why}"
             ));
         }
+        // Перехват поднят, но недавно ломался: в те мгновения, пока служба
+        // его пересоздавала, приложения из списка шли без него.
+        if self.linked && self.divert {
+            if let Some(restarted) = &self.divert_restarted {
+                warnings.push(format!(
+                    "Служба: {restarted}. Подробности — в журнале службы."
+                ));
+            }
+        }
 
-        set_text(self.status, &status);
+        // Тексты ставятся только изменившиеся: шапку пересчитывают многие
+        // события, и каждый SetWindowText — лишняя перерисовка. Показ и
+        // скрытие — всегда: они дёшевы, а `build` прячет строки после
+        // первого пересчёта.
+        if self.status_text != status {
+            set_text(self.status, &status);
+            self.status_text = status.clone();
+        }
         let before =
             (self.warn_shown, std::mem::take(&mut self.warn_text), std::mem::take(&mut self.vpn_text));
         self.warn_text = warnings.join("\r\n\r\n");
         self.warn_shown = !self.warn_text.is_empty();
-        if self.warn_shown {
+        if self.warn_shown && self.warn_text != before.1 {
             set_text(self.warn, &self.warn_text);
         }
         unsafe { ShowWindow(self.warn, if self.warn_shown { SW_SHOW } else { SW_HIDE }) };
@@ -1002,7 +1146,7 @@ impl App {
         // служба на связи: без неё эта строка была бы воспоминанием.
         let shown = self.linked && !self.vpns.is_empty();
         self.vpn_text = if shown { vpn_lines(&self.vpns) } else { String::new() };
-        if shown {
+        if shown && self.vpn_text != before.2 {
             set_text(self.vpn_note, &self.vpn_text);
         }
         unsafe { ShowWindow(self.vpn_note, if shown { SW_SHOW } else { SW_HIDE }) };
@@ -1037,7 +1181,12 @@ impl App {
         }
     }
 
+    /// Значок окна. Та же точка — ничего не делаем: значок не создаётся
+    /// заново и окну не шлётся WM_SETICON на каждый пересчёт шапки.
     fn set_window_icon(&mut self, dot: Dot) {
+        if self.win_dot == Some(dot) && !self.win_icon.is_null() {
+            return;
+        }
         let size = unsafe { GetSystemMetrics(SM_CXICON) }.max(16);
         let fresh = crate::icon::dot(dot, size);
         if fresh.is_null() {
@@ -1053,6 +1202,7 @@ impl App {
             }
         }
         self.win_icon = fresh;
+        self.win_dot = Some(dot);
     }
 
     /// Годится ли выбранная строка для лончера.
@@ -1281,9 +1431,20 @@ impl App {
         if id != IDC_SETTINGS {
             self.drop_settings_wait();
         }
+        if id != IDC_STORE {
+            self.drop_store_wait();
+        }
         match id {
             IDC_ADD => self.add_app(),
-            IDC_STORE => self.add_store_app(),
+            IDC_STORE => {
+                // Меню откроется по ответу рабочего потока на это нажатие
+                // (`store_wanted`): оболочка и обход процессов — сотни
+                // миллисекунд, окно на это время не замирает.
+                self.store_asked += 1;
+                self.store_wanted = Some(self.store_asked);
+                self.set_hint(STORE_WAIT, false);
+                svc::load_store(Target::new(self.hwnd), self.store_asked);
+            }
             IDC_VPN => self.vpn_menu(),
             IDC_LANE => self.lane_menu(),
             IDC_AUTOSTART => self.toggle_autostart(),
@@ -1346,13 +1507,13 @@ impl App {
     /// запущенное: имя семейства брали у процесса.) Запущенные пакеты, у
     /// которых значка в «Пуске» нет, в меню тоже попадают — под именем
     /// программы.
-    fn add_store_app(&mut self) {
+    ///
+    /// Установленное и запущенное собирает рабочий поток (`svc::load_store`);
+    /// сюда приходит готовое.
+    fn add_store_app(&mut self, installed: &[(String, String)], running: &[(String, String)]) {
         let listed: Vec<AppTarget> =
             self.policy.rules.iter().map(|rule| rule.target.clone()).collect();
-        let installed = apps::installed();
-        // Заодно освежить названия для таблицы: за это уже заплачено.
-        self.remember_titles(&installed);
-        let choices = store_choices(&installed, &running_packages(), &listed);
+        let choices = store_choices(installed, running, &listed);
         if choices.is_empty() {
             self.set_hint("приложений из Store, которых ещё нет в списке, не нашлось", false);
             return;
@@ -2230,10 +2391,28 @@ impl App {
         self.refresh_head();
     }
 
+    /// Связь со службой. «Связи нет» поток подписки шлёт только при
+    /// потере, но и повтор ничего не меняет: всё устаревшее уже сброшено, а
+    /// перестраивать таблицу (с прокруткой) и значки заново незачем.
+    /// «Связь есть» — всегда новая подписка, и за ним идёт снимок процессов.
     fn on_link(&mut self, linked: bool) {
+        if !linked && !self.linked && self.link_known {
+            return;
+        }
+        let was = self.linked;
+        self.link_known = true;
         self.linked = linked;
         if linked {
-            self.set_hint("", false);
+            // Новая подписка (после потери связи или по `svc::resubscribe`)
+            // пришлёт запущенные приложения заново: прежнее знание о них
+            // заменяется снимком, а не смешивается с ним.
+            if !self.processes.is_empty() {
+                self.processes.clear();
+                self.refresh_list();
+            }
+            if !was {
+                self.set_hint("", false);
+            }
             svc::load_policy(Target::new(self.hwnd));
             svc::load_state(Target::new(self.hwnd));
         } else {
@@ -2243,6 +2422,7 @@ impl App {
             self.vpns_known = false;
             self.updates = None;
             self.settings_wanted = None;
+            self.store_wanted = None;
             self.supervised.clear();
             // Без службы о прямых соединениях судить не по чему; вопрос по
             // устаревшей находке был бы ложью.
@@ -2281,13 +2461,26 @@ impl App {
                 // спрятали, свернули или человек ушёл в другую программу —
                 // меню незачем: у свёрнутого окна кнопка за краем экрана, а
                 // меню окна не на переднем плане щелчком мимо не закрыть.
-                let here = unsafe {
-                    IsWindowVisible(self.hwnd) != 0
-                        && IsIconic(self.hwnd) == 0
-                        && GetForegroundWindow() == self.hwnd
-                };
-                if !self.leaving && here {
+                if !self.leaving && self.in_front() {
                     self.settings_menu();
+                }
+            }
+            Reply::Store { asked, installed, running } => {
+                // Заодно освежить названия для таблицы: за это уже заплачено.
+                let titles = package_titles(&installed);
+                self.titles_loaded = true;
+                if titles != self.titles {
+                    self.titles = titles;
+                    self.refresh_list();
+                }
+                if self.store_wanted != Some(asked) {
+                    return;
+                }
+                self.drop_store_wait();
+                // Меню — последним и только перед глазами, по тем же
+                // причинам, что у «Настроек…».
+                if !self.leaving && self.in_front() {
+                    self.add_store_app(&installed, &running);
                 }
             }
             Reply::SettingsFailed(asked, text) => {
@@ -2382,6 +2575,7 @@ impl App {
         // Служба новее окна — значит, обновление уже поставлено и файл
         // окна подменён: пора стать новым и самому.
         self.divert_error = status.divert_error.clone();
+        self.divert_restarted = status.divert_restarted.clone();
         let done = RESTARTED_FOR.load(Ordering::Acquire);
         match restart_plan(vpnsplit_core::BUILD, status.build, done) {
             Restart::Now => self.restart_updated(status.build),
@@ -2421,6 +2615,25 @@ impl App {
     fn drop_settings_wait(&mut self) {
         if self.settings_wanted.take().is_some() && self.hint_text == SETTINGS_WAIT {
             self.set_hint("", false);
+        }
+    }
+
+    /// То же для меню «Из Store…».
+    fn drop_store_wait(&mut self) {
+        if self.store_wanted.take().is_some() && self.hint_text == STORE_WAIT {
+            self.set_hint("", false);
+        }
+    }
+
+    /// Окно перед глазами: видно, не свёрнуто и на переднем плане. Только
+    /// тогда меню, открывшееся по ответу, к месту: у свёрнутого окна кнопка
+    /// за краем экрана, а меню окна не на переднем плане щелчком мимо не
+    /// закрыть.
+    fn in_front(&self) -> bool {
+        unsafe {
+            IsWindowVisible(self.hwnd) != 0
+                && IsIconic(self.hwnd) == 0
+                && GetForegroundWindow() == self.hwnd
         }
     }
 
@@ -2502,7 +2715,7 @@ fn divert_state(linked: bool, divert: bool, supervised: bool) -> &'static str {
 /// первой же живой проверке оказался в меню строкой «msedgewebview2.exe —
 /// Microsoft.Windows.Search», потому что рисует себя чужой программой из
 /// `Program Files`.
-fn running_packages() -> Vec<(String, String)> {
+pub(crate) fn running_packages() -> Vec<(String, String)> {
     let system = std::env::var_os("SystemRoot").map(PathBuf::from);
     let mut found = Vec::new();
     for (pid, name) in vpnsplit_net::proc::list() {
@@ -3608,5 +3821,146 @@ mod tests {
     #[test]
     fn status_without_colon_goes_whole() {
         assert_eq!(short("Туннель не поднят"), "туннель не поднят");
+    }
+
+    use super::{queue, Later, LATER_LIMIT};
+    use crate::svc::Reply;
+    use std::collections::VecDeque;
+    use vpnsplit_core::{Event, Status};
+
+    /// Очередь словами: L+/L- — связь, E — событие, S/S7 — состояние (с
+    /// номером нажатия «Настроек…»), R — другой ответ, X — выход.
+    fn shape(later: &VecDeque<Later>) -> Vec<String> {
+        later
+            .iter()
+            .map(|item| match item {
+                Later::Link(true) => "L+".to_owned(),
+                Later::Link(false) => "L-".to_owned(),
+                Later::Event(_) => "E".to_owned(),
+                Later::Reply(reply) => match &**reply {
+                    Reply::State(_) => "S".to_owned(),
+                    Reply::SettingsState(asked, _) => format!("S{asked}"),
+                    _ => "R".to_owned(),
+                },
+                Later::Exit => "X".to_owned(),
+            })
+            .collect()
+    }
+
+    fn link(linked: bool) -> Later {
+        Later::Link(linked)
+    }
+
+    fn event() -> Later {
+        Later::Event(Box::new(Event::ProcessGone { pid: 4 }))
+    }
+
+    fn state(build: u64) -> Later {
+        Later::Reply(Box::new(Reply::State(Status { build, ..Status::default() })))
+    }
+
+    #[test]
+    fn repeated_news_about_the_link_collapse() {
+        let mut later = VecDeque::new();
+        for _ in 0..5 {
+            assert!(!queue(&mut later, link(false)));
+        }
+        assert_eq!(shape(&later), ["L-"]);
+        queue(&mut later, link(true));
+        assert_eq!(shape(&later), ["L-", "L+"]);
+        // Связь мигала, пока был открыт вопрос: важно, что терялась и что в
+        // конце есть, — сколько раз, неважно.
+        queue(&mut later, link(false));
+        queue(&mut later, link(true));
+        assert_eq!(shape(&later), ["L-", "L+"]);
+        queue(&mut later, link(false));
+        assert_eq!(shape(&later), ["L-"]);
+    }
+
+    #[test]
+    fn a_new_subscription_without_loss_stays_one() {
+        let mut later = VecDeque::new();
+        queue(&mut later, link(true));
+        queue(&mut later, link(true));
+        assert_eq!(shape(&later), ["L+"]);
+        // Событие между ними — часть снимка первой подписки: связь здесь не
+        // сливается.
+        queue(&mut later, event());
+        queue(&mut later, link(true));
+        assert_eq!(shape(&later), ["L+", "E", "L+"]);
+    }
+
+    #[test]
+    fn only_the_newest_state_is_kept() {
+        let mut later = VecDeque::new();
+        queue(&mut later, state(1));
+        queue(&mut later, event());
+        queue(&mut later, state(2));
+        assert_eq!(shape(&later), ["E", "S"]);
+        let Some(Later::Reply(reply)) = later.back() else { panic!("ответа нет") };
+        assert!(matches!(&**reply, Reply::State(status) if status.build == 2));
+    }
+
+    #[test]
+    fn a_merged_state_keeps_the_settings_click() {
+        let mut later = VecDeque::new();
+        queue(&mut later, Later::Reply(Box::new(Reply::SettingsState(7, Status::default()))));
+        queue(&mut later, Later::Reply(Box::new(Reply::Saved)));
+        queue(&mut later, state(3));
+        assert_eq!(shape(&later), ["R", "S7"]);
+        let Some(Later::Reply(reply)) = later.back() else { panic!("ответа нет") };
+        assert!(matches!(&**reply, Reply::SettingsState(7, status) if status.build == 3));
+    }
+
+    #[test]
+    fn an_overflow_keeps_only_the_loss_of_link_and_the_exit() {
+        let mut later = VecDeque::new();
+        queue(&mut later, link(false));
+        queue(&mut later, link(true));
+        queue(&mut later, Later::Exit);
+        let mut overflowed = 0;
+        for _ in 0..LATER_LIMIT {
+            if queue(&mut later, event()) {
+                overflowed += 1;
+            }
+        }
+        assert_eq!(overflowed, 1, "переполнение — одно на предел");
+        assert_eq!(shape(&later)[..2], ["L-", "X"]);
+        assert!(later.len() <= LATER_LIMIT);
+    }
+
+    /// Снимок новой подписки, пришедший, пока вопрос ещё открыт, выбрасывается
+    /// следующим переполнением вместе с «связь есть»: поэтому подписываются
+    /// заново не при переполнении, а когда очередь разобрана (`App::resync`),
+    /// и каждое переполнение снова ставит `Shell::resync`.
+    #[test]
+    fn a_second_overflow_drops_the_new_subscription_too() {
+        let mut later = VecDeque::new();
+        queue(&mut later, link(false));
+        let mut overflowed = 0;
+        for _ in 0..LATER_LIMIT {
+            overflowed += usize::from(queue(&mut later, event()));
+        }
+        assert_eq!(overflowed, 1);
+        // Новая подписка: «связь есть» и снимок — в ту же очередь.
+        queue(&mut later, link(true));
+        for _ in 0..LATER_LIMIT {
+            overflowed += usize::from(queue(&mut later, event()));
+        }
+        assert_eq!(overflowed, 2, "второе переполнение тоже сообщается");
+        assert_eq!(shape(&later)[0], "L-");
+        assert!(
+            !shape(&later).iter().any(|item| item == "L+"),
+            "«связь есть» выброшено: без новой подписки окно осталось бы без связи"
+        );
+    }
+
+    #[test]
+    fn the_queue_never_grows_past_the_limit() {
+        let mut later = VecDeque::new();
+        for _ in 0..LATER_LIMIT * 3 {
+            queue(&mut later, event());
+            assert!(later.len() <= LATER_LIMIT);
+        }
     }
 }

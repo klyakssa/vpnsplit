@@ -25,17 +25,24 @@ pub struct Tray {
     icon: HICON,
     size: i32,
     added: bool,
+    /// Что стоит в трее сейчас: точка и подсказка. Без перемен `show`
+    /// ничего не делает — значок не создаётся заново и проводник не
+    /// дёргается на каждый пересчёт шапки.
+    shown: Option<(Dot, String)>,
 }
 
 impl Tray {
     pub fn new(hwnd: HWND) -> Self {
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
-        Tray { hwnd, icon: std::ptr::null_mut(), size, added: false }
+        Tray { hwnd, icon: std::ptr::null_mut(), size, added: false, shown: None }
     }
 
     /// Поставить или обновить значок. Подсказка — короткая строка: Windows
     /// обрезает её по 127 знакам, поэтому полное описание живёт в окне.
     pub fn show(&mut self, kind: Dot, tip: &str) {
+        if self.added && unchanged(self.shown.as_ref(), kind, tip) {
+            return;
+        }
         let fresh = icon::dot(kind, self.size);
         let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -54,6 +61,8 @@ impl Tray {
         if ok {
             self.added = true;
         }
+        // Не вышло — не запоминаем: следующий пересчёт попробует снова.
+        self.shown = ok.then(|| (kind, tip.to_owned()));
         // Старый значок освобождается только после того, как Windows взяла
         // новый: до этого он ещё нарисован в трее.
         if !self.icon.is_null() {
@@ -90,6 +99,7 @@ impl Tray {
     /// несуществующий.
     pub fn lost(&mut self) {
         self.added = false;
+        self.shown = None;
     }
 
     pub fn remove(&mut self) {
@@ -101,6 +111,7 @@ impl Tray {
             unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
             self.added = false;
         }
+        self.shown = None;
         if !self.icon.is_null() {
             unsafe { DestroyIcon(self.icon) };
             self.icon = std::ptr::null_mut();
@@ -136,6 +147,11 @@ pub fn menu(hwnd: HWND) {
     }
 }
 
+/// Стоит ли в трее уже ровно это.
+fn unchanged(shown: Option<&(Dot, String)>, kind: Dot, tip: &str) -> bool {
+    shown.is_some_and(|(dot, text)| *dot == kind && text == tip)
+}
+
 /// Сколько символов подсказки влезет в `szTip`. На входе строка уже с нулём
 /// на конце; место под этот ноль в буфере остаётся всегда, иначе Windows
 /// прочитает за границу массива.
@@ -145,8 +161,18 @@ fn fit(text: &[u16], capacity: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{fit, unchanged};
+    use crate::icon::Dot;
     use crate::win::wide;
+
+    #[test]
+    fn the_same_dot_and_tip_are_not_shown_again() {
+        let shown = (Dot::Up, "vpnsplit — туннель поднят".to_owned());
+        assert!(unchanged(Some(&shown), Dot::Up, "vpnsplit — туннель поднят"));
+        assert!(!unchanged(Some(&shown), Dot::Down, "vpnsplit — туннель поднят"));
+        assert!(!unchanged(Some(&shown), Dot::Up, "vpnsplit — туннель не поднят"));
+        assert!(!unchanged(None, Dot::Up, "vpnsplit — туннель поднят"));
+    }
 
     #[test]
     fn short_tip_fits_whole() {

@@ -6,6 +6,7 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use vpnsplit_core::{
     AppTarget, Event, Login, Policy, Request, Response, Secret, Status, VpnAction,
 };
@@ -65,6 +66,11 @@ pub enum Reply {
     /// Спрашивает не службу, а оболочку Windows, но ждать её в потоке
     /// окна так же нельзя.
     Titles(Vec<(String, String)>),
+    /// Ответ для кнопки «Из Store…»: номер того нажатия (меню открывается
+    /// только по ответу на своё, как у «Настроек…»), всё установленное
+    /// (название и семейство) и запущенные пакеты (имя программы и
+    /// семейство).
+    Store { asked: u64, installed: Vec<(String, String)>, running: Vec<(String, String)> },
 }
 
 /// Окно как число: `HWND` — указатель, через границу потока его так не
@@ -107,25 +113,92 @@ pub unsafe fn take<T>(lparam: isize) -> Option<Box<T>> {
     }
 }
 
+/// Просьба окна подписаться заново и чем прервать текущее чтение подписки.
+/// Флаг и ручка — под одним замком: поток подписки снимает флаг и ставит
+/// ручку новой подписки разом, и просьба, пришедшая в это время, достаётся
+/// либо старой подписке (её и так меняют), либо новой — но не теряется и не
+/// рвёт новую впустую.
+struct Resubscribe {
+    wanted: bool,
+    reading: Option<vpnsplit_net::stall::Remote>,
+}
+
+static RESUBSCRIBE: Mutex<Resubscribe> = Mutex::new(Resubscribe { wanted: false, reading: None });
+
+fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Подписаться заново: окно выбросило отложенные события (их набралось
+/// больше предела, пока был открыт вопрос), а новая подписка начинается со
+/// снимка — туннеля и запущенных приложений. Текущее чтение прерывается
+/// сразу, не дожидаясь следующего события: его может не быть долго.
+pub fn resubscribe() {
+    let mut resubscribe = lock(&RESUBSCRIBE);
+    resubscribe.wanted = true;
+    if let Some(remote) = &resubscribe.reading {
+        remote.doom();
+    }
+}
+
 /// Поток подписки: пока служба жива — спит в чтении канала и пересылает
 /// события окну. Служба ушла — ждёт и пробует снова.
+///
+/// О связи окну говорится только при переменах: «связь есть» — на каждую
+/// новую подписку (за ним всегда идёт снимок), «связи нет» — один раз, а не
+/// на каждую неудачную попытку. Раньше «нет» приходило каждые две секунды,
+/// и окно всякий раз перестраивало таблицу (сбрасывая прокрутку) и значки.
 pub fn watch(target: Target) {
     std::thread::Builder::new()
         .name("subscribe".into())
-        .spawn(move || loop {
-            // Ошибка подключения — это обычное «службы сейчас нет»:
-            // ждём и пробуем снова, ничего не сообщая, кроме потери связи.
-            if let Ok(events) = vpnsplit_net::pipe::subscribe() {
-                target.post(WM_LINK, 1, 0);
-                for event in events {
-                    match event {
-                        Ok(event) => target.deliver::<Event>(WM_EVENT, event),
-                        Err(_) => break,
+        .spawn(move || {
+            let mut told: Option<bool> = None;
+            loop {
+                // Сторож — свой на каждую подписку: прерванный однажды, он
+                // прерывает и все следующие чтения.
+                let watch = vpnsplit_net::stall::Watch::this_thread().ok();
+                {
+                    let mut resubscribe = lock(&RESUBSCRIBE);
+                    // Просьба, оставшаяся от прошлой подписки, новой не
+                    // касается: она и так начнётся со снимка.
+                    resubscribe.wanted = false;
+                    resubscribe.reading = watch.as_ref().map(|watch| watch.remote());
+                }
+                // Ошибка подключения — это обычное «службы сейчас нет»:
+                // ждём и пробуем снова, ничего не сообщая, кроме потери связи.
+                if let Ok(mut events) = vpnsplit_net::pipe::subscribe() {
+                    target.post(WM_LINK, 1, 0);
+                    told = Some(true);
+                    loop {
+                        let next = match &watch {
+                            Some(watch) => watch.guard(None, || events.next().transpose()),
+                            None => events.next().transpose(),
+                        };
+                        match next {
+                            Ok(Some(event)) => target.deliver::<Event>(WM_EVENT, event),
+                            Ok(None) | Err(_) => break,
+                        }
+                        if lock(&RESUBSCRIBE).wanted {
+                            break;
+                        }
                     }
                 }
+                let again = {
+                    let mut resubscribe = lock(&RESUBSCRIBE);
+                    resubscribe.reading = None;
+                    resubscribe.wanted
+                };
+                drop(watch);
+                if again {
+                    // Связь не терялась: новая подписка — сразу, без «нет».
+                    continue;
+                }
+                if told != Some(false) {
+                    target.post(WM_LINK, 0, 0);
+                    told = Some(false);
+                }
+                std::thread::sleep(RETRY);
             }
-            target.post(WM_LINK, 0, 0);
-            std::thread::sleep(RETRY);
         })
         .ok();
 }
@@ -155,14 +228,87 @@ pub fn load_policy(target: Target) {
     }, target);
 }
 
-/// Спросить состояние. Нужно ради kill-switch: события о туннеле несут
-/// только сам туннель, а стоят ли запреты — знает служба.
-pub fn load_state(target: Target) {
-    spawn(move || match ask(Request::GetStatus) {
+/// Вопросы о состоянии, слитые в один. Окно спрашивает состояние на многие
+/// события, и раньше каждое заводило свой поток и своё соединение со
+/// службой. Теперь в полёте не больше одного вопроса; просьбы, пришедшие за
+/// это время, сливаются в один повтор после ответа — он и принесёт самое
+/// свежее.
+#[derive(Default)]
+struct Coalesce {
+    busy: bool,
+    again: bool,
+}
+
+impl Coalesce {
+    /// Пора ли заводить вопрос. Ложь — он уже в полёте, и после ответа его
+    /// зададут ещё раз.
+    fn start(&mut self) -> bool {
+        if self.busy {
+            self.again = true;
+            false
+        } else {
+            self.busy = true;
+            true
+        }
+    }
+
+    /// Ответ получен. Истина — пока ждали, просили ещё раз: спросить снова.
+    fn finish(&mut self) -> bool {
+        if self.again {
+            self.again = false;
+            true
+        } else {
+            self.busy = false;
+            false
+        }
+    }
+
+    /// Вопрос не задан или сорвался (поток не завёлся, паника): следующая
+    /// просьба должна завести новый, а не ждать этого вечно.
+    fn abort(&mut self) {
+        *self = Coalesce::default();
+    }
+}
+
+static STATE_ASK: Mutex<Coalesce> = Mutex::new(Coalesce { busy: false, again: false });
+
+fn state_reply() -> Reply {
+    match ask(Request::GetStatus) {
         Ok(Response::Status(status)) => Reply::State(status),
         Ok(other) => Reply::Failed(format!("служба ответила неожиданно: {other:?}")),
         Err(e) => Reply::Failed(format!("служба не отвечает: {e}")),
-    }, target);
+    }
+}
+
+/// Спросить состояние. Нужно ради kill-switch: события о туннеле несут
+/// только сам туннель, а стоят ли запреты — знает служба. Вопросы сливаются
+/// (`Coalesce`): каждый ответ доставляется — повтор нужен ради свежести, а
+/// не вместо уже полученного.
+pub fn load_state(target: Target) {
+    if !lock(&STATE_ASK).start() {
+        return;
+    }
+    // Паника в потоке не должна навсегда оставить «вопрос в полёте».
+    struct Unstick;
+    impl Drop for Unstick {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                lock(&STATE_ASK).abort();
+            }
+        }
+    }
+    let spawned = std::thread::Builder::new().name("ipc-state".into()).spawn(move || {
+        let _unstick = Unstick;
+        loop {
+            target.deliver(WM_REPLY, state_reply());
+            if !lock(&STATE_ASK).finish() {
+                break;
+            }
+        }
+    });
+    if spawned.is_err() {
+        lock(&STATE_ASK).abort();
+    }
 }
 
 /// То же, что `load_state`, но для меню «Настройки…»: `ask_no` — номер
@@ -189,6 +335,20 @@ pub fn save_policy(target: Target, policy: Policy) {
 /// Спросить у оболочки названия установленных приложений из Store.
 pub fn load_titles(target: Target) {
     spawn(|| Reply::Titles(crate::apps::installed()), target);
+}
+
+/// Для кнопки «Из Store…»: всё установленное и запущенные пакеты. И то и
+/// другое — сотни миллисекунд (оболочка, обход процессов), поэтому не в
+/// потоке окна. `ask_no` — номер нажатия, ответ вернётся с ним.
+pub fn load_store(target: Target, ask_no: u64) {
+    spawn(
+        move || Reply::Store {
+            asked: ask_no,
+            installed: crate::apps::installed(),
+            running: crate::window::running_packages(),
+        },
+        target,
+    );
 }
 
 /// Своё подключение, как его заказывает окно: имя, текст конфига и то, что
@@ -453,13 +613,42 @@ pub fn launch_now(path: &Path) -> Result<String, String> {
     // Если поток почему-то уже не принимает канал, держим его открытым сами
     // до выхода лончера — по той же причине, что выше.
     let unread = child.stderr.take().and_then(|stderr| pipe_tx.send(stderr).err());
-    let status = child.wait().map_err(|e| format!("лончер: не дождались выхода: {e}"));
+    let status = wait_launcher(&mut child);
     drop(unread);
     if status?.success() {
         return Ok(name);
     }
     let text = text_rx.recv_timeout(STDERR_GRACE).unwrap_or_default();
     Err(format!("{name} не запущен: {}", last_line(&text)))
+}
+
+/// Сколько ждать выхода лончера. Он спрашивает службу о туннеле и ставит
+/// хуки (два ожидания внутри внедрения), а потом выходит сам. Без предела
+/// повисший лончер держал бы поток окна в «запускаю…», а ярлык с `--run`
+/// оставлял бы невидимый процесс навсегда. Предел щедрый, а не 30 с: убитый
+/// посреди внедрения лончер оставил бы приложение созданным, но не
+/// отпущенным, — пусть на это уйдёт заведомо больше, чем нужно живому.
+const LAUNCHER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Дождаться выхода лончера, но не дольше [`LAUNCHER_PATIENCE`]; не
+/// дождались — остановить его и сказать об этом словами.
+fn wait_launcher(child: &mut std::process::Child) -> Result<std::process::ExitStatus, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    let limit = LAUNCHER_PATIENCE.as_millis() as u32;
+    // Ручка процесса живёт, пока жив `child`: он у нас по ссылке.
+    let waited = unsafe { WaitForSingleObject(child.as_raw_handle() as HANDLE, limit) };
+    if waited == WAIT_TIMEOUT {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "лончер не ответил за {} с и остановлен; если приложение так и не открылось, \
+             запусти его ещё раз",
+            LAUNCHER_PATIENCE.as_secs()
+        ));
+    }
+    child.wait().map_err(|e| format!("лончер: не дождались выхода: {e}"))
 }
 
 /// Сколько ждать остаток stderr после выхода лончера.
@@ -524,6 +713,27 @@ mod tests {
         assert!(failed.ends_with("через VPN; оборвать не удалось 2"), "{failed}");
         let refused = moved_text("Telegram", &Moved { moved: 0, skipped: 0, failed: 2 });
         assert_eq!(refused, "Telegram: оборвать не удалось 2");
+    }
+
+    #[test]
+    fn questions_about_the_state_merge_into_one_repeat() {
+        let mut ask = Coalesce::default();
+        assert!(ask.start(), "первый вопрос задаётся");
+        assert!(!ask.start(), "второй ждёт первого");
+        assert!(!ask.start(), "и третий сливается со вторым");
+        assert!(ask.finish(), "после ответа — один повтор");
+        assert!(!ask.finish(), "повтор кончился — вопросов в полёте нет");
+        assert!(ask.start(), "следующая просьба снова заводит вопрос");
+        assert!(!ask.finish());
+    }
+
+    #[test]
+    fn a_broken_question_does_not_block_the_next_one() {
+        let mut ask = Coalesce::default();
+        assert!(ask.start());
+        assert!(!ask.start());
+        ask.abort();
+        assert!(ask.start(), "сорвавшийся вопрос не держит следующих");
     }
 
     #[test]
