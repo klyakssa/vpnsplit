@@ -392,6 +392,8 @@ pub struct Shell {
     hover: Cell<HWND>,
     /// Кнопка, чья подсказка сейчас показана.
     tip_shown: Cell<HWND>,
+    /// С каким текстом показанная подсказка поставлена на место.
+    tip_placed: Cell<&'static str>,
 }
 
 /// То, что пришло, пока `App` был занят.
@@ -479,6 +481,8 @@ struct Look {
     tips: HWND,
     run: HWND,
     shortcut: HWND,
+    /// Тексты подсказок запуска и ярлыка (`App::tip_said`).
+    tip_said: [&'static str; 2],
     warn: HWND,
     vpn_note: HWND,
     hint: HWND,
@@ -509,6 +513,7 @@ impl Shell {
             newest_policy,
             hover: Cell::new(std::ptr::null_mut()),
             tip_shown: Cell::new(std::ptr::null_mut()),
+            tip_placed: Cell::new(""),
         })
     }
 
@@ -575,6 +580,9 @@ impl Shell {
                 continue;
             }
             self.look.set(app.look());
+            // Обработчик мог сменить текст показанной подсказки или сделать
+            // кнопку под мышью доступной.
+            unsafe { self.sync_tip(app.hwnd) };
             let next = self.later.borrow_mut().pop_front();
             match next {
                 Some(later) => app.run_later(later),
@@ -668,6 +676,7 @@ impl App {
             tips: self.tips,
             run: self.run,
             shortcut: self.shortcut,
+            tip_said: *self.tip_said.borrow(),
             warn: self.warn,
             vpn_note: self.vpn_note,
             hint: self.hint,
@@ -2820,6 +2829,15 @@ fn tip_info(window: HWND, button: HWND) -> TTTOOLINFOW {
     }
 }
 
+/// Текст подсказки кнопки по снимку окна.
+fn tip_text(look: &Look, button: HWND) -> &'static str {
+    if button == look.run {
+        look.tip_said[0]
+    } else {
+        look.tip_said[1]
+    }
+}
+
 /// Точка экрана для TTM_TRACKPOSITION: x в младшем слове, y в старшем.
 fn screen_point(x: i32, y: i32) -> LPARAM {
     ((y as u16 as u32) << 16 | x as u16 as u32) as LPARAM
@@ -2886,15 +2904,8 @@ impl Shell {
         {
             return;
         }
-        let info = tip_info(window, button);
-        let info_ptr = &info as *const TTTOOLINFOW as LPARAM;
-        let mut cursor = POINT { x: 0, y: 0 };
-        let mut over = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        let mut frame = over;
-        if GetCursorPos(&mut cursor) == 0
-            || GetWindowRect(button, &mut over) == 0
-            || GetWindowRect(window, &mut frame) == 0
-        {
+        let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(window, &mut frame) == 0 {
             return;
         }
         // Размер подсказки известен только показанной: TTM_GETBUBBLESIZE
@@ -2903,17 +2914,55 @@ impl Shell {
         // «уходила» из окна, подсказка пряталась и показывалась снова —
         // мигала (проверено вживую). Поэтому сначала показать, потом
         // измерить и поставить на место — до того, как она нарисуется.
+        let info = tip_info(window, button);
         SendMessageW(look.tips, TTM_TRACKPOSITION, 0, screen_point(frame.left, frame.top));
-        SendMessageW(look.tips, TTM_TRACKACTIVATE, 1, info_ptr);
+        SendMessageW(look.tips, TTM_TRACKACTIVATE, 1, &info as *const TTTOOLINFOW as LPARAM);
         self.tip_shown.set(button);
-        let mut bubble = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        if GetWindowRect(look.tips, &mut bubble) == 0 {
+        self.place_tip(window, button);
+    }
+
+    /// Поставить показанную подсказку над кнопкой — по её нынешнему
+    /// размеру. Сменился текст — сменился размер, а Windows держит прежний
+    /// левый верхний угол: длинный текст рос бы вниз, на кнопку и под мышь.
+    unsafe fn place_tip(&self, window: HWND, button: HWND) {
+        let look = self.look.get();
+        self.tip_placed.set(tip_text(&look, button));
+        let mut cursor = POINT { x: 0, y: 0 };
+        let mut over = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut frame = over;
+        let mut bubble = over;
+        if GetCursorPos(&mut cursor) == 0
+            || GetWindowRect(button, &mut over) == 0
+            || GetWindowRect(window, &mut frame) == 0
+            || GetWindowRect(look.tips, &mut bubble) == 0
+        {
             return;
         }
         let (width, height) = (bubble.right - bubble.left, bubble.bottom - bubble.top);
         let x = (cursor.x - width / 2).clamp(frame.left, (frame.right - width).max(frame.left));
         let y = over.top - height - scale(4, look.dpi);
         SendMessageW(look.tips, TTM_TRACKPOSITION, 0, screen_point(x, y));
+    }
+
+    /// После обработчика. Кнопка под мышью стала доступной — подсказку
+    /// уже спрятал `App::set_tip`, а здесь забывается, что мышь на серой
+    /// кнопке: иначе, посерей кнопка снова под неподвижной мышью, первое
+    /// же движение сочли бы прежним, и подсказка не вернулась бы. Сменился
+    /// текст показанной — поставить её на место заново.
+    unsafe fn sync_tip(&self, window: HWND) {
+        let hover = self.hover.get();
+        if hover.is_null() || self.look.get().tips.is_null() {
+            return;
+        }
+        if IsWindowEnabled(hover) != 0 {
+            self.hide_tip(window);
+            self.hover.set(std::ptr::null_mut());
+            return;
+        }
+        let shown = self.tip_shown.get();
+        if !shown.is_null() && tip_text(&self.look.get(), shown) != self.tip_placed.get() {
+            self.place_tip(window, shown);
+        }
     }
 
     /// Спрятать подсказку, если показана, и забыть о задержке.
@@ -2947,8 +2996,12 @@ fn why_no_shortcut(chosen: Option<&AppRule>) -> Option<&'static str> {
 
 /// Почему «Запустить через VPN» серая; `None` — доступна. Сначала то,
 /// что само не пройдёт: правилу пути B кнопка не нужна никогда, а служба
-/// и туннель — дело времени.
+/// и туннель — дело времени. Без службы и без выбора — о службе: список
+/// без неё пуст или старый, и «выберите приложение» не помогло бы.
 fn why_not_run(linked: bool, up: bool, chosen: Option<&AppRule>) -> Option<&'static str> {
+    if chosen.is_none() && !linked {
+        return Some(NO_SERVICE);
+    }
     why_no_shortcut(chosen).or(if !linked {
         Some(NO_SERVICE)
     } else if !up {
@@ -4029,8 +4082,9 @@ mod tests {
         assert_eq!(why_not_run(false, true, Some(&launched)), Some(NO_SERVICE));
         assert_eq!(why_not_run(true, false, Some(&launched)), Some(NO_TUNNEL));
         assert_eq!(why_no_shortcut(Some(&launched)), None);
-        // Ничего не выбрано.
+        // Ничего не выбрано; без службы выбирать не из чего.
         assert_eq!(why_not_run(true, true, None), Some(PICK_FIRST));
+        assert_eq!(why_not_run(false, false, None), Some(NO_SERVICE));
         assert_eq!(why_no_shortcut(None), Some(PICK_FIRST));
     }
 
