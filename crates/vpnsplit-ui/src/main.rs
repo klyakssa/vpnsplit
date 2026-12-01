@@ -49,7 +49,7 @@ fn after_update(args: &[String]) -> Option<Option<u64>> {
 use win::wide;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX,
 };
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -112,10 +112,11 @@ fn main() {
     }
 
     unsafe {
-        // Без этого SysListView32 не зарегистрирован, и таблица не создастся.
+        // Без этого SysListView32 не зарегистрирован, и таблица не создастся;
+        // ICC_BAR_CLASSES — ради подсказок у серых кнопок.
         let controls = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES,
         };
         InitCommonControlsEx(&controls);
     }

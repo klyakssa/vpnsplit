@@ -1,8 +1,9 @@
 //! Окно: состояние туннеля сверху, список приложений, три кнопки.
 //!
-//! Ни одного таймера. Всё, что окно показывает, приходит событием службы;
-//! единственное повторяющееся действие во всей программе — попытка
-//! переподключиться к службе раз в две секунды, и она в рабочем потоке.
+//! Ни одного повторяющегося таймера. Всё, что окно показывает, приходит
+//! событием службы; единственное повторяющееся действие во всей программе —
+//! попытка переподключиться к службе раз в две секунды, и она в рабочем
+//! потоке. Разовый таймер один: задержка подсказки у серой кнопки.
 
 use crate::icon::Dot;
 use crate::list;
@@ -19,7 +20,7 @@ use vpnsplit_core::{
     ovpn, AppRule, AppTarget, Event, Mechanism, Policy, Routing, Status, TunnelState, UpdateState,
     VpnAction, VpnState,
 };
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     DeleteObject, DrawTextW, GetDC, GetSysColor, GetSysColorBrush, InvalidateRect, ReleaseDC,
     SelectObject, SetBkColor, SetTextColor, COLOR_WINDOW, DT_CALCRECT, DT_WORDBREAK, HBRUSH, HDC,
@@ -31,9 +32,13 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, NMHDR,
-    NMLVCUSTOMDRAW,
+    NMLVCUSTOMDRAW, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_IDISHWND, TTF_TRACK, TTM_ADDTOOLW,
+    TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
+    TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -47,7 +52,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MF_POPUP, MF_SEPARATOR, MF_STRING,
     MINMAXINFO, SIZE_MINIMIZED, SM_CXICON,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, CW_USEDEFAULT, WS_EX_TOPMOST,
+    WS_POPUP, ChildWindowFromPointEx, GetCursorPos, KillTimer, SetTimer, CWP_SKIPINVISIBLE,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_TIMER, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_NCCREATE, WM_NOTIFY, WM_RBUTTONUP, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WS_CHILD,
     WS_TABSTOP, WS_VISIBLE,
@@ -75,6 +82,28 @@ const IDC_AUTOSTART: u32 = 1007;
 const IDC_VPN: u32 = 1008;
 const IDC_LANE: u32 = 1009;
 const IDC_SETTINGS: u32 = 1010;
+
+/// Подсказки у серых «Запустить через VPN» и «Сделать ярлык»: ширина при
+/// 96 точках на дюйм, через сколько после того, как мышь легла на кнопку,
+/// подсказка показывается (как у обычных подсказок Windows), и номер
+/// таймера этой задержки. Таймер разовый: подсказка ждёт, не задержится ли
+/// мышь, — иначе она вспыхивала бы от каждого пролёта над кнопками.
+const TIP_WIDTH: i32 = 360;
+const TIP_DELAY_MS: u32 = 500;
+const TIP_TIMER: usize = 0x7419;
+
+/// Почему кнопка запуска или ярлыка серая. Правило одно и для кнопки, и
+/// для подсказки (`why_not_run`, `why_no_shortcut`).
+const PICK_FIRST: &str = "Сначала выберите приложение в списке.";
+const LED_ANYWAY: &str = "Это приложение служба ведёт в VPN сама, как его ни запусти: \
+ярлыком, из «Пуска», при входе в Windows. Запускать его через vpnsplit не нужно.\n\n\
+Если в строке написано «не ведётся — запустите заново», приложение запустили раньше, \
+чем взяли под правило. Закройте его полностью, вместе со значком у часов, и \
+запустите как обычно.";
+const NO_SERVICE: &str = "Служба vpnsplit не отвечает. Когда связь вернётся, кнопка \
+станет доступна.";
+const NO_TUNNEL: &str = "VPN не подключён, а без него приложение не запустится. \
+Подключите VPN, и кнопка станет доступна.";
 
 /// Ширина галочки «Запускать с Windows» при 96 точках на дюйм.
 const AUTOSTART_WIDTH: i32 = 168;
@@ -193,6 +222,13 @@ pub struct App {
     del: HWND,
     shortcut: HWND,
     run: HWND,
+    /// Подсказки у серых «Сделать ярлык» и «Запустить через VPN»: почему
+    /// недоступны. Показывает и прячет их окно само (`Shell::on_mouse`):
+    /// серая кнопка мышь не получает.
+    tips: HWND,
+    /// Что сейчас в подсказках (запуск, ярлык): тот же текст заново не
+    /// ставится — `update_buttons` зовётся на каждом ответе службы.
+    tip_said: RefCell<[&'static str; 2]>,
     /// Галочка «Запускать с Windows» — в строке состояния справа.
     autostart: HWND,
     /// Кнопка «VPN…»: добавить своё подключение или забыть одно из них.
@@ -352,6 +388,10 @@ pub struct Shell {
     resync: Cell<bool>,
     /// То же, что `App::newest_policy`.
     newest_policy: Rc<RefCell<Option<Policy>>>,
+    /// Серая кнопка с подсказкой, на которой лежит мышь.
+    hover: Cell<HWND>,
+    /// Кнопка, чья подсказка сейчас показана.
+    tip_shown: Cell<HWND>,
 }
 
 /// То, что пришло, пока `App` был занят.
@@ -436,6 +476,9 @@ fn queue(later: &mut VecDeque<Later>, item: Later) -> bool {
 #[derive(Clone, Copy)]
 struct Look {
     list: HWND,
+    tips: HWND,
+    run: HWND,
+    shortcut: HWND,
     warn: HWND,
     vpn_note: HWND,
     hint: HWND,
@@ -464,6 +507,8 @@ impl Shell {
             gone: Cell::new(false),
             resync: Cell::new(false),
             newest_policy,
+            hover: Cell::new(std::ptr::null_mut()),
+            tip_shown: Cell::new(std::ptr::null_mut()),
         })
     }
 
@@ -571,6 +616,8 @@ impl App {
             del: std::ptr::null_mut(),
             shortcut: std::ptr::null_mut(),
             run: std::ptr::null_mut(),
+            tips: std::ptr::null_mut(),
+            tip_said: RefCell::new(["", ""]),
             autostart: std::ptr::null_mut(),
             vpn_button: std::ptr::null_mut(),
             lane_button: std::ptr::null_mut(),
@@ -618,6 +665,9 @@ impl App {
     fn look(&self) -> Look {
         Look {
             list: self.list,
+            tips: self.tips,
+            run: self.run,
+            shortcut: self.shortcut,
             warn: self.warn,
             vpn_note: self.vpn_note,
             hint: self.hint,
@@ -710,6 +760,7 @@ impl App {
         self.autostart = self.checkbox("Запускать с Windows", IDC_AUTOSTART);
         self.show_autostart(crate::autostart::enabled());
         self.settings = self.button("Настройки…", IDC_SETTINGS);
+        self.tips = self.make_tips();
 
         self.tray = Tray::new(self.hwnd);
         self.make_fonts();
@@ -737,6 +788,63 @@ impl App {
                 GetModuleHandleW(std::ptr::null()) as _,
                 std::ptr::null(),
             )
+        }
+    }
+
+    /// Окно подсказок с двумя местами — кнопка запуска и ярлык.
+    ///
+    /// Обычной подсказкой, которая сама следит за мышью, тут не обойтись:
+    /// серая кнопка мышь не получает (Windows отдаёт её окну), а подсказки
+    /// Windows над серым окном не показываются, как их ни привязывай — к
+    /// кнопке, к её прямоугольнику в окне, с передачей движений вручную.
+    /// Проверено вживую: ни разу не показалась. Поэтому подсказка
+    /// «следящая» (`TTF_TRACK`): показывает и прячет её окно само
+    /// (`Shell::on_mouse`), когда мышь легла на серую кнопку и ушла с неё.
+    fn make_tips(&self) -> HWND {
+        unsafe {
+            let tips = CreateWindowExW(
+                WS_EX_TOPMOST,
+                TOOLTIPS_CLASSW,
+                std::ptr::null(),
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                self.hwnd,
+                std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()) as _,
+                std::ptr::null(),
+            );
+            if tips.is_null() {
+                return tips;
+            }
+            for button in [self.run, self.shortcut] {
+                let mut empty = [0u16];
+                let mut info = tip_info(self.hwnd, button);
+                info.lpszText = empty.as_mut_ptr();
+                SendMessageW(tips, TTM_ADDTOOLW, 0, &info as *const TTTOOLINFOW as LPARAM);
+            }
+            tips
+        }
+    }
+
+    /// Текст подсказки; `slot` — место в `tip_said`. Кнопка серая ровно
+    /// тогда, когда текст не пустой: пустой — кнопка стала доступна, и
+    /// показанная подсказка прячется.
+    fn set_tip(&self, button: HWND, slot: usize, text: &'static str) {
+        if self.tips.is_null() || self.tip_said.borrow()[slot] == text {
+            return;
+        }
+        self.tip_said.borrow_mut()[slot] = text;
+        let mut buffer = wide(text);
+        let mut info = tip_info(self.hwnd, button);
+        info.lpszText = buffer.as_mut_ptr();
+        unsafe {
+            SendMessageW(self.tips, TTM_UPDATETIPTEXTW, 0, &info as *const TTTOOLINFOW as LPARAM);
+            if text.is_empty() {
+                SendMessageW(self.tips, TTM_TRACKACTIVATE, 0, &info as *const TTTOOLINFOW as LPARAM);
+            }
         }
     }
 
@@ -980,6 +1088,10 @@ impl App {
             x += width + gap;
         }
         place(self.run, w - m - run_w, buttons_y, run_w, height);
+        if !self.tips.is_null() {
+            let tip_w = scale(TIP_WIDTH, self.dpi) as LPARAM;
+            unsafe { SendMessageW(self.tips, TTM_SETMAXTIPWIDTH, 0, tip_w) };
+        }
 
         // Последняя колонка добирает остаток ширины таблицы.
         let taken = scale(COL_APP + COL_STATE + COL_WHERE + 24, self.dpi);
@@ -1214,11 +1326,12 @@ impl App {
     /// два способа сразу, и уже не понять, который из них сработал.
     /// Ровно это и случилось при первой же живой проверке.
     fn runnable(&self) -> bool {
-        list::selected(self.list)
-            .and_then(|row| self.policy.rules.get(row))
-            .is_some_and(|rule| {
-                matches!(rule.target, AppTarget::Executable(_)) && rule.mechanism() == Mechanism::Inject
-            })
+        why_no_shortcut(self.chosen()).is_none()
+    }
+
+    /// Выбранное в таблице правило.
+    fn chosen(&self) -> Option<&AppRule> {
+        list::selected(self.list).and_then(|row| self.policy.rules.get(row))
     }
 
     /// Можно ли запустить выбранное через лончер прямо сейчас. Одно условие
@@ -1228,7 +1341,7 @@ impl App {
         // Туннеля нет — лончер всё равно откажется, и честнее показать
         // это недоступной кнопкой, а не ошибкой после щелчка.
         let up = matches!(self.tunnel, TunnelState::Up(_));
-        self.linked && up && self.runnable()
+        why_not_run(self.linked, up, self.chosen()).is_none()
     }
 
     fn update_buttons(&self) {
@@ -1250,6 +1363,10 @@ impl App {
             EnableWindow(self.shortcut, runnable as i32);
             EnableWindow(self.run, self.can_run() as i32);
         }
+        // Подсказки говорят ровно то, из-за чего кнопки серые: условия те же.
+        let up = matches!(self.tunnel, TunnelState::Up(_));
+        self.set_tip(self.run, 0, why_not_run(self.linked, up, chosen).unwrap_or(""));
+        self.set_tip(self.shortcut, 1, why_no_shortcut(chosen).unwrap_or(""));
     }
 
     /// Сколько запущенных приложений идёт мимо туннеля.
@@ -2688,6 +2805,159 @@ fn short(status: &str) -> String {
     }
 }
 
+/// Место подсказки — серая кнопка `button` окна `window`.
+fn tip_info(window: HWND, button: HWND) -> TTTOOLINFOW {
+    TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE,
+        hwnd: window,
+        uId: button as usize,
+        rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        hinst: std::ptr::null_mut(),
+        lpszText: std::ptr::null_mut(),
+        lParam: 0,
+        lpReserved: std::ptr::null_mut(),
+    }
+}
+
+/// Точка экрана для TTM_TRACKPOSITION: x в младшем слове, y в старшем.
+fn screen_point(x: i32, y: i32) -> LPARAM {
+    ((y as u16 as u32) << 16 | x as u16 as u32) as LPARAM
+}
+
+/// Серая дочерняя кнопка под точкой (в координатах окна), если она там.
+/// Обычный поиск окна под мышью серые окна пропускает — этот нет.
+unsafe fn grey_child(window: HWND, point: POINT) -> Option<HWND> {
+    let child = ChildWindowFromPointEx(window, point, CWP_SKIPINVISIBLE);
+    (!child.is_null() && child != window && IsWindowEnabled(child) == 0).then_some(child)
+}
+
+/// Подсказки у серых кнопок (`App::make_tips`). Здесь, а не в `App`:
+/// мышь ходит и тогда, когда `App` занят.
+impl Shell {
+    /// Мышь над окном. Легла на серую кнопку с подсказкой — через
+    /// `TIP_DELAY_MS` показать её; ушла, нажала или покинула окно —
+    /// спрятать.
+    unsafe fn on_mouse(&self, window: HWND, message: u32, lparam: LPARAM) {
+        let look = self.look.get();
+        if look.tips.is_null() {
+            return;
+        }
+        let grey = if message == WM_MOUSEMOVE {
+            let point = POINT {
+                x: (lparam & 0xFFFF) as u16 as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32,
+            };
+            grey_child(window, point).filter(|button| *button == look.run || *button == look.shortcut)
+        } else {
+            None
+        };
+        let grey = grey.unwrap_or(std::ptr::null_mut());
+        if grey == self.hover.get() {
+            return;
+        }
+        self.hide_tip(window);
+        self.hover.set(grey);
+        if grey.is_null() {
+            return;
+        }
+        SetTimer(window, TIP_TIMER, TIP_DELAY_MS, None);
+        // Уйдёт мышь из окна прямо с кнопки — скажет WM_MOUSELEAVE.
+        let mut track = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: window,
+            dwHoverTime: 0,
+        };
+        TrackMouseEvent(&mut track);
+    }
+
+    /// Задержка вышла. Мышь всё ещё на серой кнопке — показать подсказку
+    /// над ней: под кнопками край окна, а то и экрана.
+    unsafe fn show_tip(&self, window: HWND) {
+        KillTimer(window, TIP_TIMER);
+        let look = self.look.get();
+        let button = self.hover.get();
+        if look.tips.is_null()
+            || button.is_null()
+            || IsWindowEnabled(button) != 0
+            || IsWindowVisible(window) == 0
+            || IsIconic(window) != 0
+        {
+            return;
+        }
+        let info = tip_info(window, button);
+        let info_ptr = &info as *const TTTOOLINFOW as LPARAM;
+        let mut cursor = POINT { x: 0, y: 0 };
+        let mut over = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut frame = over;
+        if GetCursorPos(&mut cursor) == 0
+            || GetWindowRect(button, &mut over) == 0
+            || GetWindowRect(window, &mut frame) == 0
+        {
+            return;
+        }
+        // Размер подсказки известен только показанной: TTM_GETBUBBLESIZE
+        // меряет текст той, что показана сейчас, а до показа — ничей, и
+        // отвечал нулём. Подсказка тогда вставала прямо под мышь, мышь
+        // «уходила» из окна, подсказка пряталась и показывалась снова —
+        // мигала (проверено вживую). Поэтому сначала показать, потом
+        // измерить и поставить на место — до того, как она нарисуется.
+        SendMessageW(look.tips, TTM_TRACKPOSITION, 0, screen_point(frame.left, frame.top));
+        SendMessageW(look.tips, TTM_TRACKACTIVATE, 1, info_ptr);
+        self.tip_shown.set(button);
+        let mut bubble = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(look.tips, &mut bubble) == 0 {
+            return;
+        }
+        let (width, height) = (bubble.right - bubble.left, bubble.bottom - bubble.top);
+        let x = (cursor.x - width / 2).clamp(frame.left, (frame.right - width).max(frame.left));
+        let y = over.top - height - scale(4, look.dpi);
+        SendMessageW(look.tips, TTM_TRACKPOSITION, 0, screen_point(x, y));
+    }
+
+    /// Спрятать подсказку, если показана, и забыть о задержке.
+    unsafe fn hide_tip(&self, window: HWND) {
+        KillTimer(window, TIP_TIMER);
+        let shown = self.tip_shown.replace(std::ptr::null_mut());
+        let tips = self.look.get().tips;
+        if !shown.is_null() && !tips.is_null() {
+            let info = tip_info(window, shown);
+            SendMessageW(tips, TTM_TRACKACTIVATE, 0, &info as *const TTTOOLINFOW as LPARAM);
+        }
+    }
+}
+
+/// Годится ли правило для лончера. Кнопка запуска и ярлык — это лончер,
+/// то есть хуки пути A; правило «приложение и все его потомки» ведёт
+/// служба, как приложение ни запусти (подробно — у `App::runnable`).
+fn launchable(rule: &AppRule) -> bool {
+    matches!(rule.target, AppTarget::Executable(_)) && rule.mechanism() == Mechanism::Inject
+}
+
+/// Почему «Сделать ярлык» серая; `None` — доступна. Ярлык — просто файл,
+/// ни служба, ни туннель для него не нужны.
+fn why_no_shortcut(chosen: Option<&AppRule>) -> Option<&'static str> {
+    match chosen {
+        None => Some(PICK_FIRST),
+        Some(rule) if !launchable(rule) => Some(LED_ANYWAY),
+        Some(_) => None,
+    }
+}
+
+/// Почему «Запустить через VPN» серая; `None` — доступна. Сначала то,
+/// что само не пройдёт: правилу пути B кнопка не нужна никогда, а служба
+/// и туннель — дело времени.
+fn why_not_run(linked: bool, up: bool, chosen: Option<&AppRule>) -> Option<&'static str> {
+    why_no_shortcut(chosen).or(if !linked {
+        Some(NO_SERVICE)
+    } else if !up {
+        Some(NO_TUNNEL)
+    } else {
+        None
+    })
+}
+
 /// Что написать в строке правила «приложение и все его потомки».
 ///
 /// Четыре ответа, и важна граница между двумя последними. Поднятый
@@ -3188,6 +3458,14 @@ pub unsafe extern "system" fn wndproc(
     // окна; общая ссылка на него безопасна и во вложенном вызове.
     let shell = &*shell;
 
+    if matches!(message, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+        shell.on_mouse(hwnd, message, lparam);
+    }
+    if message == WM_TIMER && wparam == TIP_TIMER {
+        shell.show_tip(hwnd);
+        return 0;
+    }
+
     // Без App.
     match message {
         WM_CTLCOLORSTATIC => {
@@ -3250,6 +3528,9 @@ pub unsafe extern "system" fn wndproc(
             // было выходом — значок пропадал, и вернуть окно можно было
             // только запустив программу заново (замечено пользователем
             // 23.11.2026). Выход — пунктом «Выход» в меню значка.
+            // Подсказку у серой кнопки — тоже: спрятанное окно своих
+            // подсказок не прячет, а мышь (Alt+F4) могла остаться на кнопке.
+            shell.on_mouse(hwnd, WM_MOUSELEAVE, 0);
             ShowWindow(hwnd, SW_HIDE);
             return 0;
         }
@@ -3446,7 +3727,8 @@ impl App {
 mod tests {
     use super::{
         block_view, connections, divert_state, move_balloon, move_question, restart_plan,
-        settings_view, short, store_choices, unasked, under, Restart, RESTARTED_FOR_UNKNOWN,
+        settings_view, short, store_choices, unasked, under, why_no_shortcut, why_not_run,
+        Restart, LED_ANYWAY, NO_SERVICE, NO_TUNNEL, PICK_FIRST, RESTARTED_FOR_UNKNOWN,
     };
     use std::path::Path;
     use vpnsplit_core::{AppTarget, UpdateState};
@@ -3725,6 +4007,31 @@ mod tests {
         assert!(under(Path::new(r"C:\Windows\"), Path::new(r"c:\windows\explorer.exe")));
         assert!(!under(root, Path::new(r"C:\Windows2\app.exe")));
         assert!(!under(root, Path::new(r"C:\Program Files\WindowsApps\A_1\a.exe")));
+    }
+
+    #[test]
+    fn a_grey_launch_button_says_why() {
+        use vpnsplit_core::{AppRule, Mechanism};
+        let exe = || AppTarget::Executable(r"C:\Apps\Telegram.exe".into());
+        // Правило «приложение и все его потомки» — путь B: лончер ему не
+        // нужен ни при каком туннеле, и это объясняется первым.
+        let family = AppRule::tunnel_family(exe());
+        assert_eq!(family.mechanism(), Mechanism::Divert);
+        assert_eq!(why_not_run(true, true, Some(&family)), Some(LED_ANYWAY));
+        assert_eq!(why_not_run(false, false, Some(&family)), Some(LED_ANYWAY));
+        assert_eq!(why_no_shortcut(Some(&family)), Some(LED_ANYWAY));
+        let store = AppRule::tunnel_family(AppTarget::Package("Claude_pzs8sxrjxfjjc".into()));
+        assert_eq!(why_no_shortcut(Some(&store)), Some(LED_ANYWAY));
+        // Путь A: служба и туннель — по порядку, ярлыку они не нужны.
+        let mut launched = AppRule::tunnel_family(exe());
+        launched.mechanism = Some(Mechanism::Inject);
+        assert_eq!(why_not_run(true, true, Some(&launched)), None);
+        assert_eq!(why_not_run(false, true, Some(&launched)), Some(NO_SERVICE));
+        assert_eq!(why_not_run(true, false, Some(&launched)), Some(NO_TUNNEL));
+        assert_eq!(why_no_shortcut(Some(&launched)), None);
+        // Ничего не выбрано.
+        assert_eq!(why_not_run(true, true, None), Some(PICK_FIRST));
+        assert_eq!(why_no_shortcut(None), Some(PICK_FIRST));
     }
 
     #[test]
