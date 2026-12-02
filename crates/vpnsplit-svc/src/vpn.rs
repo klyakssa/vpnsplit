@@ -44,7 +44,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use vpnsplit_core::{ovpn, Policy, Routing, VpnAction, VpnState};
-use vpnsplit_net::iface;
+use vpnsplit_net::{iface, routes};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -115,6 +115,27 @@ const STABLE: Duration = Duration::from_secs(60);
 
 /// Паузы перед повтором, секунды; последняя повторяется.
 const PAUSES: [u64; 5] = [2, 5, 15, 30, 60];
+
+/// Самая долгая пауза OpenVPN между попытками подключиться
+/// (`--connect-retry`).
+const RETRY_MOST: Duration = Duration::from_secs(10);
+
+/// Сколько молчания сервера OpenVPN считает обрывом (`--ping-restart`).
+const SILENCE: Duration = Duration::from_secs(30);
+
+/// Вернувшаяся сеть перезапускает OpenVPN, только если тот проработал хотя
+/// бы столько: только что запущенный и так пробует по новой сети.
+const KICK_AFTER: Duration = Duration::from_secs(5);
+
+/// И не чаще, чем раз в столько: роутер, пока загружается, дёргает сеть
+/// несколько раз подряд, а каждый перезапуск обрывает начатую попытку.
+const KICK_GAP: Duration = Duration::from_secs(15);
+
+/// Адрес, путь к которому показывает, как машина ходит в интернет. Пакетов
+/// туда не шлётся — у системы только спрашивается маршрут. Сеть для
+/// документации (TEST-NET-3): за ней никого нет, но маршрут к ней — тот же,
+/// что ко всему интернету.
+const ANY_OUTSIDE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
 
 /// Пока туннель держит другая программа, о его падении нам скажет смена
 /// сети. Это страховка на случай, если не скажет.
@@ -768,6 +789,12 @@ impl Vpn {
         self.say_limited("подключение: забыто", "забыто: конфиг и пароли убраны");
     }
 
+    /// Поднят ли наш туннель: у занятого адаптера есть адрес.
+    fn tunnel_up(&self) -> bool {
+        let Some(name) = self.hub.adapter_of(self.id) else { return false };
+        iface::list().is_ok_and(|adapters| adapters.iter().any(|a| a.name == name && a.usable()))
+    }
+
     /// Адаптер, на котором сейчас работает наш OpenVPN.
     fn adapter(&self) -> Option<String> {
         matches!(self.lock().phase, Phase::Running).then(|| self.hub.adapter_of(self.id)).flatten()
@@ -893,6 +920,10 @@ impl Vpn {
         // почему.
         let mut blocked: Option<(u64, &'static str)> = None;
         let mut seen = self.lock().serial;
+        // Каким путём машина ходила в интернет при прошлом взгляде и когда
+        // OpenVPN в последний раз перезапускали из-за его возвращения.
+        let mut home = home_route();
+        let mut kicked: Option<Instant> = None;
         loop {
             // Умершего — забрать и сказать, от чего он умер.
             if let Some(code) = child.as_ref().and_then(|running| running.done.try_recv().ok()) {
@@ -996,6 +1027,35 @@ impl Vpn {
                 self.set_phase(Phase::Unable(why.to_owned()));
                 self.wait(None);
                 continue;
+            }
+            // Сеть вернулась (роутер перезагрузился, Wi-Fi переподключился) —
+            // ждать паузы незачем ни нашей, ни OpenVPN: тот мог как раз уйти
+            // в паузу до десяти секунд или повиснуть на минуту в попытке,
+            // начатой, пока сети не было.
+            let now_home = home_route();
+            let came_back = now_home.is_some() && now_home != home;
+            home = now_home;
+            if came_back && !self.lock().by_code {
+                if retry.take().is_some() {
+                    failures = 0;
+                    self.say("сеть вернулась — подключаюсь сразу, не дожидаясь паузы");
+                }
+                let stalled = child.as_ref().is_some_and(|running| running.since.elapsed() >= KICK_AFTER);
+                let rested = kicked.is_none_or(|at| at.elapsed() >= KICK_GAP);
+                if stalled && rested && !self.tunnel_up() {
+                    if let Some(running) = child.take() {
+                        // Адаптер остаётся за нами: тот же OpenVPN сейчас же
+                        // встанет на него снова. Отпусти мы его, следующий
+                        // запуск мог бы застать адаптер ещё поднятым и завести
+                        // новый.
+                        self.stop(running, "сеть вернулась — переподключаюсь сразу");
+                        self.log.lock().unwrap_or_else(|e| e.into_inner()).file = None;
+                        kicked = Some(Instant::now());
+                        failures = 0;
+                        retry = None;
+                        continue;
+                    }
+                }
             }
             if child.is_some() {
                 // Работает. Разбудит либо его конец, либо перемена — а пока
@@ -1958,9 +2018,12 @@ fn arguments(config: &Path, askpass: Option<&Path>, auth: Option<&Path>) -> Vec<
     list
 }
 
-/// Что добавляется, когда подключение настоящее.
+/// Что добавляется, когда подключение настоящее. Всё это идёт после
+/// конфига и потому сильнее того, что написано в нём.
 fn live_arguments(exit_event: &str, adapter: &str) -> Vec<OsString> {
     let metric = ROUTE_METRIC.to_string();
+    let retry_most = RETRY_MOST.as_secs().to_string();
+    let silence = SILENCE.as_secs().to_string();
     [
         // Выйти по нашему событию, а не по Ctrl+C: консоли у него нет.
         "--service",
@@ -1977,10 +2040,35 @@ fn live_arguments(exit_event: &str, adapter: &str) -> Vec<OsString> {
         "0.0.0.0",
         "vpn_gateway",
         metric.as_str(),
+        // Пауза между попытками подключиться растёт у OpenVPN вдвое до пяти
+        // минут. Интернет, вернувшийся в начале такой паузы, ждал её конца:
+        // после перезагрузки роутера пауза дошла до 300 с.
+        "--connect-retry",
+        "2",
+        retry_most.as_str(),
+        // Сколько молчания сервера считать обрывом. Сервер обычно велит
+        // ждать две минуты (`ping-restart 120`), и всё это время служба
+        // считала бы подключение живым. Сервер при этом шлёт ping каждые
+        // 10 с, так что 30 с тишины — три пропущенных подряд.
+        "--pull-filter",
+        "ignore",
+        "ping-restart",
+        "--ping-restart",
+        silence.as_str(),
     ]
     .into_iter()
     .map(OsString::from)
     .collect()
+}
+
+/// Каким путём машина ходит в интернет мимо туннелей: интерфейс и свой
+/// адрес на нём. `None` — такого пути нет: кабель выдернут, роутер
+/// перезагружается, или наружу ведёт только туннель.
+fn home_route() -> Option<routes::Route> {
+    let route = routes::best_route(ANY_OUTSIDE)?;
+    let adapters = iface::list().ok()?;
+    let adapter = adapters.iter().find(|a| a.index.get() == route.interface_index)?;
+    (!adapter.looks_like_tunnel() && !is_tap(adapter)).then_some(route)
 }
 
 fn pause(failures: u32) -> Duration {
@@ -2112,7 +2200,8 @@ mod tests {
         let live = live_arguments("evt", "OpenVPN TAP-Windows6 #2");
         assert_eq!(
             words(live.clone()),
-            "--service evt 0 --dev-node OpenVPN TAP-Windows6 #2 --route 0.0.0.0 0.0.0.0 vpn_gateway 5000"
+            "--service evt 0 --dev-node OpenVPN TAP-Windows6 #2 --route 0.0.0.0 0.0.0.0 vpn_gateway 5000 \
+             --connect-retry 2 10 --pull-filter ignore ping-restart --ping-restart 30"
         );
         // Имя адаптера с пробелами — одно слово.
         assert_eq!(live[4].to_string_lossy(), "OpenVPN TAP-Windows6 #2");

@@ -173,7 +173,7 @@ const BLOCKS: &[&str] = &["ca", "cert", "key", "tls-auth", "tls-crypt", "tls-cry
 /// одна из них не принимает путь к файлу и не запускает программ.
 const KEEP: &[&str] = &[
     "client", "dev", "dev-type", "proto", "remote", "remote-random", "remote-random-hostname",
-    "resolv-retry", "nobind", "persist-key", "persist-tun", "remote-cert-tls", "remote-cert-eku",
+    "resolv-retry", "nobind", "persist-key", "remote-cert-tls", "remote-cert-eku",
     "remote-cert-ku", "verify-x509-name", "ns-cert-type", "cipher", "data-ciphers",
     "data-ciphers-fallback", "ncp-ciphers", "auth", "comp-lzo", "compress", "allow-compression",
     "comp-noadapt", "verb", "mute", "mute-replay-warnings", "key-direction", "tls-client",
@@ -202,6 +202,17 @@ const DROP: &[&str] = &[
     "windows-driver", "disable-dco", "dev-node", "show-net-up", "tap-sleep", "dhcp-renew",
     "dhcp-release", "pause-exit", "service", "echo",
 ];
+
+/// Директивы, которые выбрасываются молча: ими распоряжается служба, а
+/// человеку о них сказать нечего — в конфигах они стоят почти всегда.
+///
+/// `persist-tun` держал бы адаптер поднятым с прежним адресом, пока OpenVPN
+/// переподключается после обрыва. Служба узнаёт, поднят ли туннель, по
+/// адресу на адаптере — и всё время обрыва писала бы «подключено», не
+/// закрывала бы приложениям сеть и не предлагала бы потом перевести их
+/// соединения в VPN. Так и было после перезагрузки роутера: 27 минут без
+/// связи с сервером при «туннель поднят».
+const SILENT: &[&str] = &["persist-tun"];
 
 /// Директивы, из-за которых файл не принимается: они запускают программы,
 /// читают или пишут файлы, открывают управление процессом или ведут связь
@@ -421,6 +432,9 @@ pub fn sanitize(source: &str) -> Result<Config, String> {
             dropped.push(line.to_owned());
             continue;
         }
+        if SILENT.contains(&name) {
+            continue;
+        }
         if !KEEP.contains(&name) {
             return Err(format!(
                 "директива «{name}» службе незнакома; незнакомое не выполняется, потому что \
@@ -548,6 +562,10 @@ mod tests {
         assert!(!config.text.contains("redirect-gateway"));
         assert!(!config.text.contains("pull-filter"));
         assert_eq!(config.dropped.len(), 2, "{:?}", config.dropped);
+        // Адаптер служба опускает при каждом обрыве сама — и не говорит об
+        // этом: `persist-tun` стоит почти в каждом конфиге.
+        assert!(config.text.contains("persist-key\n"), "{}", config.text);
+        assert!(!config.text.contains("persist-tun"), "{}", config.text);
         assert!(config.dropped[0].starts_with("redirect-gateway"));
     }
 
