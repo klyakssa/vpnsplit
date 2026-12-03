@@ -70,6 +70,34 @@ const OPT_OUT: &str = "no-update";
 /// то есть искать. Пишет его служба по запросу `SetAutoUpdate`.
 const AUTO: &str = "update-auto";
 
+/// Файл в каталоге данных: номер сборки, которая запускалась последней.
+const LAST_BUILD: &str = "last-build";
+
+/// Запущена ли служба впервые в этой сборке — то есть после обновления (или
+/// возврата к прежней сборке). Заодно записывает номер, так что правда
+/// выпадает один раз на сборку. У сборки для разработки номера нет — ложь.
+///
+/// Нет файла — тоже правда: его заводит только сборка, где это появилось,
+/// и при первом её запуске до неё работала прежняя — или не работало ничего
+/// (первая установка), и тогда приложений под правилами ещё нет.
+pub fn first_run_of_build(store: &Store) -> bool {
+    if BUILD == 0 {
+        return false;
+    }
+    let first = is_new_build(store.load_text(LAST_BUILD).as_deref(), BUILD);
+    if first {
+        if let Err(e) = store.save_text(LAST_BUILD, &BUILD.to_string()) {
+            store.log(&format!("номер сборки не записался в {LAST_BUILD} ({e})"));
+        }
+    }
+    first
+}
+
+/// Новая ли сборка `build` по записанному прежде `last`.
+fn is_new_build(last: Option<&str>, build: u64) -> bool {
+    last.and_then(|text| text.trim().parse::<u64>().ok()) != Some(build)
+}
+
 /// Отметка в каталоге данных: номер сборки, установщик которой служба
 /// запустила. Если служба потом всё ещё старее этой сборки, установка не
 /// удалась (новая служба не поднялась, и установщик вернул прежнюю, или он
@@ -682,6 +710,15 @@ mod tests {
         assert_eq!(overdue(SETUP, now + Duration::from_secs(1), now), None);
         let late = overdue(SETUP, now, now).unwrap();
         assert!(late.starts_with(SETUP) && late.contains("15 мин"), "{late}");
+    }
+
+    #[test]
+    fn a_build_is_new_unless_the_same_number_was_written_before() {
+        assert!(!is_new_build(Some("202612030256"), 202_612_030_256));
+        assert!(!is_new_build(Some("202612030256\r\n"), 202_612_030_256));
+        assert!(is_new_build(Some("202612021457"), 202_612_030_256));
+        assert!(is_new_build(None, 202_612_030_256));
+        assert!(is_new_build(Some("мусор"), 202_612_030_256));
     }
 
     const SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

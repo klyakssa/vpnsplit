@@ -960,7 +960,17 @@ pub struct Engine {
     /// Прямые соединения, найденные у правил (см. `direct`). Замок берётся
     /// сам по себе или под `inner`, никогда — перед ним.
     direct: Mutex<direct::Ledger>,
+    /// После обновления службы (`take_over_at_start`): правила, у которых
+    /// прямые соединения при первом подъёме их VPN рвутся сами, без вопроса,
+    /// и до какого мига так. Замок берётся сам по себе.
+    takeover: Mutex<Option<(Instant, std::collections::HashSet<String>)>>,
 }
+
+/// Сколько после старта обновлённой службы прямые соединения правил, чей VPN
+/// ещё не поднялся, рвутся при его подъёме сами. Обычно VPN поднимается за
+/// секунды; поднявшийся позже — уже не часть обновления, и о его прямых
+/// соединениях окно спросит, как всегда.
+const TAKEOVER_FOR: Duration = Duration::from_secs(300);
 
 /// Сколько начал соединений не с домашнего адреса проверять за жизнь
 /// движка.
@@ -1439,6 +1449,7 @@ impl Engine {
             any_open: AtomicBool::new(false),
             up: Mutex::new(std::collections::HashSet::new()),
             direct: Mutex::new(direct::Ledger::default()),
+            takeover: Mutex::new(None),
         });
         let (seeded, _) = engine.reseed();
         // Что поднято сейчас — точка отсчёта: поднятым «только что» считается
@@ -2174,6 +2185,110 @@ impl Engine {
         self.note_direct(&rules, "служба запущена при работающем приложении");
     }
 
+    /// То же после обновления службы, но без вопроса: человек ничего не
+    /// менял, связь прервалась на секунды обновления, и вернуться ей — через
+    /// VPN. Прямыми здесь оказываются прежде всего соединения, уведённые
+    /// прежним экземпляром: их таблица ушла вместе с ним.
+    ///
+    /// Сейчас рвутся прямые соединения правил, которым без VPN напрямую
+    /// нельзя (им прямых соединений не положено вовсе), и правил, чей VPN
+    /// уже поднят. Остальные — при первом подъёме их VPN (`note_direct`), но
+    /// не позже `TAKEOVER_FOR`.
+    pub fn take_over_at_start(&self) {
+        let rules = self.watch.lock().unwrap_or_else(|e| e.into_inner()).rule_keys();
+        let up = self.lanes_up();
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let now: Vec<String> =
+            rules.iter().filter(|rule| up.contains(*rule) || !open.contains(*rule)).cloned().collect();
+        let later: std::collections::HashSet<String> =
+            rules.iter().filter(|rule| !up.contains(*rule)).cloned().collect();
+        *self.takeover.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now() + TAKEOVER_FOR, later));
+        self.cut_direct(&now, "служба обновлена");
+    }
+
+    /// Какие из правил ещё ждут своего подъёма VPN после обновления: их
+    /// прямые соединения рвутся без вопроса. Отданные из ожидания выходят —
+    /// так бывает один раз на правило.
+    fn taken_over(&self, rules: &[String]) -> Vec<String> {
+        let mut takeover = self.takeover.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((until, waiting)) = takeover.as_mut() else { return Vec::new() };
+        if Instant::now() >= *until {
+            *takeover = None;
+            return Vec::new();
+        }
+        rules.iter().filter(|rule| waiting.remove(*rule)).cloned().collect()
+    }
+
+    /// Оборвать прямые соединения правил сразу, без находки и вопроса.
+    fn cut_direct(&self, rules: &[String], why: &str) {
+        if rules.is_empty() {
+            return;
+        }
+        let Some(home) = self.place.lock().unwrap_or_else(|e| e.into_inner()).home() else { return };
+        let rows = match tcptable::connections() {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.store.log(&format!(
+                    "путь B: {why}, но таблица TCP не прочиталась ({e}) — соединения мимо VPN не                      оборваны; окно о них не спросит, они закроются сами"
+                ));
+                return;
+            }
+        };
+        let found = self.select_direct(&rows, home.source, rules);
+        // Хозяин сверяется по времени создания, как при переводе по просьбе:
+        // родословная восстановлена из записи, а номер процесса мог уже
+        // достаться другому.
+        let (doomed, skipped) = direct::to_kill(&found, &found, proc::created);
+        let mut killed = 0usize;
+        let mut failed = 0usize;
+        for direct in &doomed {
+            match tcptable::kill(&direct.connection) {
+                Ok(()) => killed += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        for rule in rules {
+            self.forget_udp_of(rule);
+        }
+        if killed + failed > 0 || skipped > 0 {
+            self.store.log(&format!(
+                "путь B: {why}: оборвано соединений мимо VPN {killed} — приложения соединятся                  заново через VPN; не оборвались {failed}, пропущено {skipped} (хозяин не узнан)"
+            ));
+        }
+    }
+
+    /// Служба уходит: оборвать соединения, уведённые в VPN. Без движка они
+    /// мертвы — адрес туннеля подставлял он, — и их пакеты пошли бы домашним
+    /// адресом. Рвётся только то, что есть в таблице уведённых, и только у
+    /// того процесса, за которым поток там записан.
+    pub fn cut_tunneled(&self) {
+        let Some(home) = self.place.lock().unwrap_or_else(|e| e.into_inner()).home() else { return };
+        let Ok(rows) = tcptable::connections() else { return };
+        let doomed: Vec<tcptable::Connection> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            rows.into_iter()
+                .filter(|row| row.state == tcptable::ESTABLISHED && row.local == home.source)
+                .filter(|row| {
+                    let key = flows::Key {
+                        protocol: ipv4::PROTO_TCP,
+                        local_port: row.local_port,
+                        remote: row.remote,
+                        remote_port: row.remote_port,
+                    };
+                    inner.table.owner(&key) == Some(row.pid)
+                })
+                .collect()
+        };
+        if doomed.is_empty() {
+            return;
+        }
+        let killed = doomed.iter().filter(|row| tcptable::kill(row).is_ok()).count();
+        self.store.log(&format!(
+            "путь B: служба уходит — оборвано уведённых в VPN соединений {killed} из {}: без              службы они мертвы; приложения соединятся заново, когда служба вернётся",
+            doomed.len()
+        ));
+    }
+
     /// Прямые соединения процессов этих правил — по таблице `rows`, если
     /// домашний адрес `home`.
     fn select_direct(&self, rows: &[tcptable::Connection], home: Ipv4Addr, rules: &[String]) -> Vec<direct::Direct> {
@@ -2194,6 +2309,11 @@ impl Engine {
     /// Найти прямые соединения правил и записать находку. Новая находка —
     /// повод окну спросить человека, и окну об этом говорится (`nudge`).
     fn note_direct(&self, rules: &[String], why: &str) {
+        // Первый подъём VPN после обновления службы — не повод спрашивать.
+        let taken = self.taken_over(rules);
+        self.cut_direct(&taken, &format!("служба обновлена, {why}"));
+        let rules: Vec<String> = rules.iter().filter(|rule| !taken.contains(rule)).cloned().collect();
+        let rules = rules.as_slice();
         if rules.is_empty() {
             return;
         }

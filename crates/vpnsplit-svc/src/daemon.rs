@@ -105,6 +105,12 @@ pub struct Shared {
     /// и SetPolicy, успевший первым, иначе поднимал движок без неё, а
     /// стартовый вызов находил движок готовым и выбрасывал её.
     family_unread: std::sync::atomic::AtomicBool,
+    /// Служба запущена впервые в этой сборке — после обновления
+    /// (`update::first_run_of_build`). Тогда соединения приложений из
+    /// списка, оставшиеся мимо VPN, первый движок рвёт сам, не спрашивая
+    /// (`Engine::take_over_at_start`): человек ничего не менял, а связь
+    /// прервалась на секунды обновления — ей и вернуться через VPN.
+    after_update: bool,
     /// Правки списка (SetPolicy) — по одной за раз, целиком: проверка,
     /// запись на диск, состояние и всё, что от списка зависит. Иначе две
     /// одновременные правки могли оставить на диске одну политику, а в
@@ -693,6 +699,14 @@ impl Drop for Daemon {
         // начатые после увидят, что служба уходит (`refresh_engine`).
         let _engine = self.shared.engine_serial.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(engine) = self.shared.engine() {
+            // Уведённые в VPN соединения без движка мертвы: адрес туннеля
+            // им подставлял он. Оставь их — и, пока служба не вернётся (а
+            // при обновлении она возвращается через секунды), их пакеты
+            // уходили бы домашним адресом, а следующий экземпляр нашёл бы
+            // их «мимо VPN» и спрашивал бы о них. Оборванные, они сразу
+            // соединяются заново: без службы — упираются в запреты, со
+            // службой — уходят в VPN.
+            engine.cut_tunneled();
             let stats = engine.stop();
             self.shared
                 .store
@@ -800,6 +814,13 @@ pub fn start(store: Store) -> Result<Daemon, String> {
         );
     }
 
+    let after_update = crate::update::first_run_of_build(&store);
+    if after_update && !policy.rules.is_empty() {
+        store.log(
+            "старт после обновления: соединения приложений из списка, оставшиеся мимо VPN,              служба оборвёт сама, не спрашивая, — приложения соединятся заново через VPN",
+        );
+    }
+
     let guard = match wfp::Guard::open() {
         Ok(guard) => Some(guard),
         Err(e) => {
@@ -903,6 +924,7 @@ pub fn start(store: Store) -> Result<Daemon, String> {
         engine: Mutex::new(None),
         engine_serial: Mutex::new(()),
         family_unread: std::sync::atomic::AtomicBool::new(true),
+        after_update,
         policy_serial: Mutex::new(()),
         learned_disk: Mutex::new(()),
         alone_disk: Mutex::new(()),
@@ -2504,7 +2526,11 @@ impl Shared {
         // Движок, поднятый позже правкой списка, этого не делает: добавить
         // правило при открытом приложении — не повод рвать его соединения.
         if first {
-            engine.offer_at_start();
+            if shared.after_update {
+                engine.take_over_at_start();
+            } else {
+                engine.offer_at_start();
+            }
         }
         moved
     }
