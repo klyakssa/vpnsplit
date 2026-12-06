@@ -113,6 +113,14 @@ const TRIED: &str = "update-tried";
 const FIRST_CHECK: Duration = Duration::from_secs(180);
 const PERIOD: Duration = Duration::from_secs(6 * 3600);
 
+/// Проверка не удалась из-за сети — следующая через столько, а не через
+/// `PERIOD`: прямой путь до GitHub бывает недоступен минутами, и ждать
+/// следующего раза шесть часов незачем.
+const RETRY_PERIOD: Duration = Duration::from_secs(30 * 60);
+
+/// Сколько раз за одну проверку пробовать скачать файл.
+const ATTEMPTS: u32 = 5;
+
 const MANIFEST_LIMIT: usize = 16 * 1024;
 const SIGNATURE_LIMIT: usize = 4 * 1024;
 const SETUP_LIMIT: usize = 64 * 1024 * 1024;
@@ -281,12 +289,84 @@ fn overdue(name: &str, deadline: Instant, now: Instant) -> Option<String> {
     })
 }
 
-/// Скачивает файл выпуска. Только HTTPS; перенаправления GitHub (на его
-/// хранилище) WinHTTP проходит сам и с HTTPS на HTTP не уходит. Не позже
-/// `deadline` (с точностью до одного ожидания WinHTTP, не больше минуты).
-fn fetch(name: &str, limit: usize, deadline: Instant) -> Result<Vec<u8>, String> {
+/// Неудача проверки. `retry` — причина в сети, а не в выпуске: повторить
+/// попытку есть смысл.
+#[derive(Debug)]
+struct Failure {
+    text: String,
+    retry: bool,
+}
+
+impl Failure {
+    fn net(text: String) -> Self {
+        Failure { text, retry: true }
+    }
+}
+
+/// Всё, что не сеть: подпись, описание, запись на диск, — повторять незачем.
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Failure { text, retry: false }
+    }
+}
+
+/// Стоит ли повторить запрос, на который сервер ответил так: сам сервер
+/// или что-то по пути занято или сбоит. «Нет такого файла» и прочие 4xx —
+/// ответ, а не сбой.
+fn transient_status(status: u32) -> bool {
+    status >= 500 || status == 429 || status == 408 || status == 0
+}
+
+/// Пауза перед попыткой номер `attempt` (считая с единицы). `None` — попытки
+/// кончились.
+fn retry_pause(attempt: u32) -> Option<Duration> {
+    const PAUSES: [u64; 4] = [5, 15, 30, 60];
+    match attempt {
+        0 | 1 => Some(Duration::ZERO),
+        n if n <= ATTEMPTS => Some(Duration::from_secs(PAUSES[(n as usize - 2).min(PAUSES.len() - 1)])),
+        _ => None,
+    }
+}
+
+/// Скачивает файл выпуска, повторяя при сбоях сети (`ATTEMPTS` раз, с
+/// растущими паузами), — но не позже `deadline`. Прямой путь от службы до
+/// хранилища GitHub бывает недоступен: запрос висит минуту и обрывается, а
+/// следующий через полминуты проходит за секунду. `say` — куда сказать, что
+/// файл дался не с первого раза.
+fn fetch(name: &str, limit: usize, deadline: Instant, say: &dyn Fn(String)) -> Result<Vec<u8>, Failure> {
+    let mut first: Option<String> = None;
+    let mut attempt = 1;
+    loop {
+        match fetch_once(name, limit, deadline) {
+            Ok(body) => {
+                if let Some(first) = first {
+                    say(format!("обновления: {name} скачан с {attempt}-й попытки (первая: {first})"));
+                }
+                return Ok(body);
+            }
+            Err(failure) if !failure.retry => return Err(failure),
+            Err(failure) => {
+                let Some(pause) = retry_pause(attempt + 1) else {
+                    return Err(Failure::net(format!("{} — попыток было {ATTEMPTS}", failure.text)));
+                };
+                if Instant::now() + pause >= deadline {
+                    return Err(failure);
+                }
+                first.get_or_insert(failure.text);
+                std::thread::sleep(pause);
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Одна попытка скачать файл выпуска. Только HTTPS; перенаправления GitHub
+/// (на его хранилище) WinHTTP проходит сам и с HTTPS на HTTP не уходит. Не
+/// позже `deadline` (с точностью до одного ожидания WinHTTP, не больше
+/// минуты).
+fn fetch_once(name: &str, limit: usize, deadline: Instant) -> Result<Vec<u8>, Failure> {
     if let Some(late) = overdue(name, deadline, Instant::now()) {
-        return Err(late);
+        return Err(late.into());
     }
     let failed = |what: &str| format!("{name}: {what} ({})", std::io::Error::last_os_error());
     unsafe {
@@ -298,12 +378,12 @@ fn fetch(name: &str, limit: usize, deadline: Instant) -> Result<Vec<u8>, String>
             0,
         ));
         if session.0.is_null() {
-            return Err(failed("сеть не открылась"));
+            return Err(failed("сеть не открылась").into());
         }
         WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 60_000);
         let connection = Net(WinHttpConnect(session.0, wide(HOST).as_ptr(), 443, 0));
         if connection.0.is_null() {
-            return Err(failed("нет соединения"));
+            return Err(Failure::net(failed("нет соединения")));
         }
         let path = format!("{BASE}{name}");
         let request = Net(WinHttpOpenRequest(
@@ -316,12 +396,12 @@ fn fetch(name: &str, limit: usize, deadline: Instant) -> Result<Vec<u8>, String>
             WINHTTP_FLAG_SECURE,
         ));
         if request.0.is_null() {
-            return Err(failed("запрос не составился"));
+            return Err(failed("запрос не составился").into());
         }
         if WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0
             || WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0
         {
-            return Err(failed("сервер не ответил"));
+            return Err(Failure::net(failed("сервер не ответил")));
         }
         let mut status = 0u32;
         let mut size = std::mem::size_of::<u32>() as u32;
@@ -334,24 +414,25 @@ fn fetch(name: &str, limit: usize, deadline: Instant) -> Result<Vec<u8>, String>
             std::ptr::null_mut(),
         );
         if status != 200 {
-            return Err(format!("{name}: сервер ответил {status}"));
+            let text = format!("{name}: сервер ответил {status}");
+            return Err(Failure { text, retry: transient_status(status) });
         }
         let mut body = Vec::new();
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
             let mut got = 0u32;
             if WinHttpReadData(request.0, chunk.as_mut_ptr() as *mut c_void, chunk.len() as u32, &mut got) == 0 {
-                return Err(failed("скачивание оборвалось"));
+                return Err(Failure::net(failed("скачивание оборвалось")));
             }
             if got == 0 {
                 return Ok(body);
             }
             body.extend_from_slice(&chunk[..got as usize]);
             if body.len() > limit {
-                return Err(format!("{name}: файл больше, чем бывает ({limit} байт)"));
+                return Err(format!("{name}: файл больше, чем бывает ({limit} байт)").into());
             }
             if let Some(late) = overdue(name, deadline, Instant::now()) {
-                return Err(late);
+                return Err(late.into());
             }
         }
     }
@@ -528,6 +609,8 @@ pub fn start(store: Store) {
         // тому, кто попросил проверить, ответ нужен всегда.
         let mut last_trouble = String::new();
         loop {
+            // Через сколько следующий круг: сбой сети — скоро, иначе как всегда.
+            let mut next = PERIOD;
             if asked {
                 store.log("обновления: проверка по просьбе");
             }
@@ -553,16 +636,22 @@ pub fn start(store: Store) {
                             store.log("обновления: выпуска новее нашей сборки на GitHub нет");
                         }
                     }
-                    Err(reason) => {
-                        remember(&format!("не вышло: {reason}"));
+                    Err(Failure { text: reason, retry }) => {
+                        let again = if retry {
+                            next = RETRY_PERIOD;
+                            format!("; следующая попытка через {} мин", RETRY_PERIOD.as_secs() / 60)
+                        } else {
+                            String::new()
+                        };
+                        remember(&format!("не вышло: {reason}{again}"));
                         if asked || reason != last_trouble {
-                            store.log(&format!("обновления: {reason}"));
+                            store.log(&format!("обновления: {reason}{again}"));
                             last_trouble = reason;
                         }
                     }
                 },
             }
-            asked = nap(PERIOD);
+            asked = nap(next);
         }
     });
     if let Err(e) = spawned {
@@ -579,12 +668,13 @@ fn newer(build: u64) -> bool {
 /// Одна проверка: есть ли выпуск новее, и если есть — поставить. Правда —
 /// нашёлся и установщик запущен. `asked` — проверку попросил человек: ему
 /// ставится и сборка, которая однажды уже не встала.
-fn check(store: &Store, dir: &Path, asked: bool) -> Result<bool, String> {
+fn check(store: &Store, dir: &Path, asked: bool) -> Result<bool, Failure> {
     let deadline = Instant::now() + CHECK_LIMIT;
-    let manifest = fetch(MANIFEST, MANIFEST_LIMIT, deadline)?;
-    let signature = fetch(SIGNATURE, SIGNATURE_LIMIT, deadline)?;
+    let say = |text: String| store.log(&text);
+    let manifest = fetch(MANIFEST, MANIFEST_LIMIT, deadline, &say)?;
+    let signature = fetch(SIGNATURE, SIGNATURE_LIMIT, deadline, &say)?;
     if !verify(&manifest, &signature, MODULUS) {
-        return Err("подпись выпуска не сходится — он не от автора программы, не ставлю".to_owned());
+        return Err("подпись выпуска не сходится — он не от автора программы, не ставлю".to_owned().into());
     }
     let release = Manifest::parse(&manifest)?;
     if !newer(release.build) {
@@ -610,9 +700,9 @@ fn check(store: &Store, dir: &Path, asked: bool) -> Result<bool, String> {
         "обновления: есть сборка {} (версия {}), у нас {BUILD} — скачиваю",
         release.build, release.version
     ));
-    let setup = fetch(SETUP, SETUP_LIMIT, deadline)?;
+    let setup = fetch(SETUP, SETUP_LIMIT, deadline, &say)?;
     if setup.len() != release.size || sha256(&setup) != Some(release.sha256) {
-        return Err("скачанный установщик не тот, что описан в выпуске, — не ставлю".to_owned());
+        return Err("скачанный установщик не тот, что описан в выпуске, — не ставлю".to_owned().into());
     }
     let folder = dir.join("update");
     std::fs::create_dir_all(&folder).map_err(|e| format!("папка обновления не создалась: {e}"))?;
@@ -622,7 +712,7 @@ fn check(store: &Store, dir: &Path, asked: bool) -> Result<bool, String> {
     // было в памяти.
     let written = std::fs::read(&path).map_err(|e| format!("установщик не перечитался: {e}"))?;
     if sha256(&written) != Some(release.sha256) {
-        return Err("установщик на диске не совпал со скачанным — не ставлю".to_owned());
+        return Err("установщик на диске не совпал со скачанным — не ставлю".to_owned().into());
     }
     // Отметка — до запуска: если установка откатится, вернувшаяся служба
     // должна об этом знать. Не записалась — не ставим вовсе: без неё
@@ -681,8 +771,9 @@ pub fn command(first: Option<&String>, second: Option<&String>, third: Option<&S
         // Спросить GitHub прямо сейчас, ничего не ставя.
         (Some("look"), ..) => {
             let deadline = Instant::now() + CHECK_LIMIT;
-            let manifest = fetch(MANIFEST, MANIFEST_LIMIT, deadline)?;
-            let signature = fetch(SIGNATURE, SIGNATURE_LIMIT, deadline)?;
+            let say = |text: String| println!("{text}");
+            let manifest = fetch(MANIFEST, MANIFEST_LIMIT, deadline, &say).map_err(|f| f.text)?;
+            let signature = fetch(SIGNATURE, SIGNATURE_LIMIT, deadline, &say).map_err(|f| f.text)?;
             let good = !MODULUS.is_empty() && verify(&manifest, &signature, MODULUS);
             let release = Manifest::parse(&manifest)?;
             println!(
@@ -710,6 +801,22 @@ mod tests {
         assert_eq!(overdue(SETUP, now + Duration::from_secs(1), now), None);
         let late = overdue(SETUP, now, now).unwrap();
         assert!(late.starts_with(SETUP) && late.contains("15 мин"), "{late}");
+    }
+
+    #[test]
+    fn a_download_is_tried_five_times_with_growing_pauses() {
+        let pauses: Vec<Option<u64>> = (1..=6).map(|n| retry_pause(n).map(|p| p.as_secs())).collect();
+        assert_eq!(pauses, [Some(0), Some(5), Some(15), Some(30), Some(60), None]);
+    }
+
+    #[test]
+    fn only_a_busy_or_failing_server_is_asked_again() {
+        for status in [500, 502, 503, 504, 429, 408, 0] {
+            assert!(transient_status(status), "{status}");
+        }
+        for status in [301, 400, 403, 404, 410] {
+            assert!(!transient_status(status), "{status}");
+        }
     }
 
     #[test]
