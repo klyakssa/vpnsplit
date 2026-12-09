@@ -518,6 +518,16 @@ fn first_exempt(chain: &[u32], mut is_exempt: impl FnMut(u32) -> bool) -> Option
     chain.iter().position(|pid| is_exempt(*pid))
 }
 
+/// Столько отпущенных правилами «всегда напрямую» процессов пишется в
+/// журнал по одному; об остальных — только общая строка.
+const RELEASED_LINES: usize = 12;
+
+/// Строка журнала об одном отпущенном процессе: не «завершился» — он жив
+/// и дальше ходит напрямую.
+fn released_line(pid: u32, rule: &str, traffic: &str) -> String {
+    format!("путь B: процесс {pid} отпущен из-под правила {rule} по правилу «всегда напрямую», за время под ним: {traffic}")
+}
+
 /// Имена образов процессов для журнала, одинаковые — вместе:
 /// «firefox.exe ×12, pingsender.exe». Завершившиеся — «образ неизвестен».
 fn image_names(pids: &[u32]) -> String {
@@ -2011,19 +2021,27 @@ impl Engine {
         (family, lines, taken)
     }
 
-    /// Отпущенные правилами «всегда напрямую»: их счёт — в итог прежнего
-    /// правила (их соединения и правда шли через VPN под ним), и строка в
-    /// журнал. Потоки их `reseed` уже выбросил из таблицы: соединения,
-    /// уведённые в VPN, оборвутся, и программа переподключится напрямую —
-    /// продолжить их домашним адресом нельзя, они открыты с адреса туннеля.
+    /// Отпущенные правилами «всегда напрямую»: строка в журнал на каждого
+    /// (`released_line`) и одна итоговая. Потоки их `reseed` уже выбросил
+    /// из таблицы: соединения, уведённые в VPN, оборвутся, и программа
+    /// переподключится напрямую — продолжить их домашним адресом нельзя,
+    /// они открыты с адреса туннеля.
+    ///
+    /// В итог прежнего правила их счёт **не** идёт: человек сказал, что
+    /// это не его программа. Firefox, принятый под Code.exe уже открытым,
+    /// иначе оставил бы у Code.exe до перезапуска службы «МИМО ТУННЕЛЯ 151»
+    /// — его собственные соединения, открытые до принятия.
     fn note_released(&self, released: &[(u32, String)]) {
         if released.is_empty() {
             return;
         }
+        let mut told = 0;
         for (pid, rule) in released {
             let traffic = self.seen.lock().unwrap_or_else(|e| e.into_inner()).remove(pid);
-            if let Some(traffic) = traffic {
-                self.finish(*pid, rule, traffic);
+            let Some(traffic) = traffic.filter(|traffic| !traffic.is_empty()) else { continue };
+            if told < RELEASED_LINES {
+                told += 1;
+                self.store.log(&released_line(*pid, rule, &traffic.describe()));
             }
         }
         let pids: Vec<u32> = released.iter().map(|(pid, _)| *pid).collect();
@@ -5926,6 +5944,13 @@ mod tests {
         // Сам процесс — «напрямую».
         assert_eq!(first_exempt(&chain, |pid| pid == 400), Some(0));
         assert_eq!(first_exempt(&chain, |_| false), None);
+    }
+
+    #[test]
+    fn a_released_process_is_not_said_to_have_ended() {
+        let line = released_line(21888, "exe:c:\\code.exe", "соединений наружу 158");
+        assert!(line.contains("21888") && line.contains("отпущен") && line.contains("exe:c:\\code.exe"), "{line}");
+        assert!(!line.contains("завершился"), "{line}");
     }
 
     #[test]
