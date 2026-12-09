@@ -1249,6 +1249,32 @@ pub fn prune_missing(learned: &mut Learned, exists: impl Fn(&Path) -> bool) -> u
     forgotten
 }
 
+/// Забывает образы `images` (ключи — пути со сложенным регистром) под
+/// всеми правилами и опустевшие правила. Возвращает забытое: правило и
+/// путь, по порядку правил и путей.
+///
+/// Для правил «всегда напрямую»: Firefox, однажды запущенный из-под
+/// Claude, выучен под его правилом, и без этого на время простоя службы
+/// ему закрывалась бы сеть — хотя теперь человек прямо сказал, что ходить
+/// ему напрямую.
+pub fn forget_images(learned: &mut Learned, images: &std::collections::HashSet<String>) -> Vec<(String, PathBuf)> {
+    let mut forgotten = Vec::new();
+    if images.is_empty() {
+        return forgotten;
+    }
+    for (rule, known) in learned.iter_mut() {
+        known.retain(|key, image| {
+            let keep = !images.contains(key);
+            if !keep {
+                forgotten.push((rule.clone(), image.path.clone()));
+            }
+            keep
+        });
+    }
+    learned.retain(|_, known| !known.is_empty());
+    forgotten
+}
+
 /// Отмечает образы, которые прямо сейчас работают под своими правилами
 /// (`alive` — правило и путь к образу), как виденные сегодня. Возвращает,
 /// изменился ли хоть один день.
@@ -2068,6 +2094,28 @@ mod tests {
         assert_eq!(learned["a"].keys().collect::<Vec<_>>(), [r"c:\a\live.exe"]);
         // Второй проход забывать уже нечего.
         assert_eq!(prune_missing(&mut learned, alive), 0);
+    }
+
+    #[test]
+    fn a_program_that_always_goes_direct_is_forgotten_under_every_rule() {
+        let firefox = r"C:\Program Files\Mozilla Firefox\firefox.exe";
+        let mut learned = Learned::new();
+        learned.insert("pkg:claude_1".to_owned(), [image(firefox, 1), image(r"C:\a\node.exe", 1)].into());
+        learned.insert("exe:c:\\code.exe".to_owned(), [image(firefox, 1)].into());
+        let exempt: std::collections::HashSet<String> = [firefox.to_lowercase()].into();
+        let forgotten = forget_images(&mut learned, &exempt);
+        assert_eq!(
+            forgotten,
+            vec![
+                ("exe:c:\\code.exe".to_owned(), PathBuf::from(firefox)),
+                ("pkg:claude_1".to_owned(), PathBuf::from(firefox)),
+            ]
+        );
+        // Правило без Firefox опустело и забыто; соседи Firefox остались.
+        assert_eq!(learned.keys().collect::<Vec<_>>(), ["pkg:claude_1"]);
+        assert_eq!(learned["pkg:claude_1"].keys().collect::<Vec<_>>(), [r"c:\a\node.exe"]);
+        assert!(forget_images(&mut learned, &exempt).is_empty());
+        assert!(forget_images(&mut learned, &Default::default()).is_empty());
     }
 
     #[test]

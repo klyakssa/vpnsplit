@@ -37,6 +37,7 @@ fn main() -> ExitCode {
         "policy" => show_policy(),
         "add" => edit_policy(args.get(1), true, false),
         "addb" => edit_policy(args.get(1), true, true),
+        "direct" => add_exempt(args.get(1)),
         "remove" => edit_policy(args.get(1), false, false),
         "move" => move_to_tunnel(args.get(1)),
         "block" => set_block(args.get(1), args.get(2)),
@@ -116,6 +117,11 @@ fn print_help() {
     println!("  add ПУТЬ.exe     добавить приложение в туннель (путь A, через лончер)");
     println!("  addb ЦЕЛЬ        добавить приложение и всех его потомков (путь B,");
     println!("                   лончер не нужен). ЦЕЛЬ — путь к .exe или имя пакета");
+    println!("  direct ЦЕЛЬ      всегда напрямую: приложение и его потомки не уходят в VPN,");
+    println!("                   даже если их запустило приложение из списка (путь B; детям");
+    println!("                   приложений через лончер не помогает). Уже уведённые");
+    println!("                   соединения оборвутся, и приложение переподключится напрямую.");
+    println!("                   Правило «в VPN» на тот же .exe сильнее, на пакет — слабее");
     println!("  remove ЦЕЛЬ      убрать приложение");
     println!("  block ЦЕЛЬ off   без VPN приложение ходит напрямую, а не блокируется (путь B);");
     println!("                   block ЦЕЛЬ on — снова блокировать, как по умолчанию");
@@ -255,6 +261,16 @@ fn status() -> Result<(), String> {
                 println!("{}  {line}", if at == 0 { "своё VPN:" } else { "         " });
             }
             println!("правил:    {}", s.rules);
+            if let Some(policy) = &policy {
+                let exempt = policy.exempt_targets();
+                if !exempt.is_empty() {
+                    println!(
+                        "всегда напрямую: {}{}",
+                        exempt.iter().map(AppTarget::display_name).collect::<Vec<_>>().join(", "),
+                        if s.exempt_rules { "" } else { " — служба старее этой настройки и уводит их в VPN вслед за родителем" }
+                    );
+                }
+            }
             println!("в туннеле: {} приложений запущено через лончер", s.attached_processes);
             match &s.divert {
                 Some(line) => {
@@ -667,6 +683,13 @@ fn use_vpn(what: &str, name: Option<&String>) -> Result<(), String> {
     let Some(rule) = policy.rules.iter_mut().find(|rule| rule.target.key() == target.key()) else {
         return Err(format!("{} нет в списке", target.display_name()));
     };
+    if rule.routing != vpnsplit_core::Routing::Tunnel {
+        return Err(format!(
+            "{} идёт всегда напрямую — подключение ему не нужно. В VPN: vpnsplit-svc addb {}",
+            rule.target.display_name(),
+            quoted(&target_text(&rule.target))
+        ));
+    }
     rule.vpn = (name != "-").then(|| name.clone());
     if rule.vpn.is_some() {
         rule.mechanism = Some(vpnsplit_core::Mechanism::Divert);
@@ -727,7 +750,9 @@ fn show_policy() -> Result<(), String> {
                         None => String::new(),
                     },
                     // Правилу «напрямую» выбирать нечего: оно и так мимо VPN.
-                    if rule.routing == vpnsplit_core::Routing::Tunnel && !rule.blocks_outside() {
+                    if rule.routing == vpnsplit_core::Routing::Direct {
+                        "  (всегда напрямую — даже если запустит приложение из списка)"
+                    } else if !rule.blocks_outside() {
                         "  (без VPN — напрямую)"
                     } else {
                         ""
@@ -1190,6 +1215,41 @@ fn target_from(text: &str) -> AppTarget {
         AppTarget::Executable(PathBuf::from(text))
     } else {
         AppTarget::Package(text.to_owned())
+    }
+}
+
+/// Правило «всегда напрямую»: приложение и его потомки не наследуют VPN
+/// от того, кто их запустил. Заменяет прежнее правило того же приложения.
+fn add_exempt(what: Option<&String>) -> Result<(), String> {
+    let what = what.ok_or("нужен путь к .exe или имя семейства пакета")?;
+    let target = target_from(what);
+    // Старая служба поведения не знает: правило сохранит, но Firefox
+    // по-прежнему уйдёт в VPN вслед за родителем.
+    let known = matches!(ask(&Request::GetStatus)?, Response::Status(s) if s.exempt_rules);
+    if !known {
+        return Err("служба старее этой настройки — обнови программу установщиком vpnsplit-setup.exe".to_owned());
+    }
+    let mut policy = match ask(&Request::GetPolicy)? {
+        Response::Policy(p) => p,
+        other => return Err(format!("неожиданный ответ: {other:?}")),
+    };
+    let key = target.key();
+    let replaced = policy.rules.iter().any(|r| r.target.key() == key);
+    policy.rules.retain(|r| r.target.key() != key);
+    policy.rules.push(AppRule::exempt(target.clone()));
+    match ask(&Request::SetPolicy(policy))? {
+        Response::Ok => {
+            println!(
+                "{}: всегда напрямую{}",
+                target.display_name(),
+                if replaced { " (прежнее правило заменено)" } else { "" }
+            );
+            println!("Если приложение уже уведено в VPN, его соединения через VPN оборвутся,");
+            println!("и оно переподключится напрямую. Что отпущено — в журнале службы.");
+            Ok(())
+        }
+        Response::Error(e) => Err(e),
+        other => Err(format!("неожиданный ответ: {other:?}")),
     }
 }
 

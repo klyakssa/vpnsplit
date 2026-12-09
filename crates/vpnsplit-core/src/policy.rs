@@ -105,6 +105,24 @@ impl Mechanism {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Routing {
     Tunnel,
+    /// «Всегда напрямую»: программа и всё, что она запустит, никогда не
+    /// наследуют VPN от родителя, кто бы её ни запустил.
+    ///
+    /// Зачем: путь B ведёт приложение вместе со всеми его потомками, и
+    /// потомком оказывается всё, что приложение запустило, — в том числе
+    /// чужая программа. Firefox, открытый помощником Claude, уходил в VPN
+    /// на всю свою жизнь, хотя в списке его нет. Такое правило говорит:
+    /// эту программу из-под чужого правила не брать.
+    ///
+    /// Если процессу подходят оба правила, побеждает более точное: правило
+    /// на файл сильнее правила на пакет. Порядок: «в VPN» на файл,
+    /// «напрямую» на файл, «в VPN» на пакет, «напрямую» на пакет. Причина:
+    /// дети упакованного приложения могут нести его пакет, и Firefox,
+    /// запущенный из Claude, иначе снова попал бы под правило Claude. При
+    /// равной точности побеждает «в VPN» — ошибка в эту сторону безопаснее.
+    ///
+    /// Работает через родословную пути B. Путь A (хуки, лончер) политики
+    /// не знает и ставит хуки всем детям — от него это правило не спасает.
     Direct,
 }
 
@@ -182,6 +200,21 @@ impl AppRule {
         }
     }
 
+    /// «Всегда напрямую» (см. `Routing::Direct`). Способ — путь B: только
+    /// его родословная это правило и исполняет, и так окно с консолью не
+    /// примут его за правило лончера. Выбор «блокировать» — «да»: правилу
+    /// он не нужен, но если его вернут в VPN, безопасное значение уже стоит.
+    pub fn exempt(target: AppTarget) -> Self {
+        Self {
+            target,
+            routing: Routing::Direct,
+            include_children: true,
+            mechanism: Some(Mechanism::Divert),
+            vpn: None,
+            block_outside: true,
+        }
+    }
+
     /// Чем это правило перехватывается на самом деле.
     pub fn mechanism(&self) -> Mechanism {
         self.mechanism.unwrap_or_else(|| self.target.mechanism())
@@ -223,10 +256,14 @@ impl Default for Policy {
 impl Policy {
     /// Сколько правил требует запущенного WinDivert. Ноль означает, что путь B
     /// можно не поднимать вовсе и не платить за него ничего.
+    ///
+    /// Правила «всегда напрямую» не в счёт: уводить им нечего, и без
+    /// правил «в VPN» движок не поднимается. Иначе окно, увидев одно такое
+    /// правило, пугало бы «перехват не поднят».
     pub fn divert_rules(&self) -> usize {
         self.rules
             .iter()
-            .filter(|rule| rule.mechanism() == Mechanism::Divert)
+            .filter(|rule| rule.mechanism() == Mechanism::Divert && rule.routing == Routing::Tunnel)
             .count()
     }
 
@@ -250,6 +287,17 @@ impl Policy {
             .collect()
     }
 
+    /// Цели правил «всегда напрямую»: их движок пути B не берёт из-под
+    /// чужих правил. Способ перехвата не важен: правило с `mechanism:
+    /// None`, написанное руками, значит то же самое.
+    pub fn exempt_targets(&self) -> Vec<AppTarget> {
+        self.rules
+            .iter()
+            .filter(|rule| rule.routing == Routing::Direct)
+            .map(|rule| rule.target.clone())
+            .collect()
+    }
+
     /// Правила пути B, которым без VPN разрешено ходить напрямую: их
     /// имена (`AppTarget::key`). Движок перехвата пропускает такие
     /// соединения как есть, когда вести их некуда, вместо того чтобы
@@ -268,10 +316,12 @@ impl Policy {
 
     /// Правило пути A для образа. Только такие правила ждут хуков, и
     /// только о таких уместно говорить «работает мимо туннеля»: у правил
-    /// пути B хуков нет и быть не должно.
+    /// пути B хуков нет и быть не должно. У правила «всегда напрямую» —
+    /// тоже: даже написанное руками без способа (`mechanism: None`, у
+    /// `.exe` это путь A), оно в VPN не ведёт, и хуков ему не ждать.
     pub fn hook_rule_for_image(&self, image: &std::path::Path) -> Option<&AppRule> {
         self.rule_for_image(image)
-            .filter(|rule| rule.mechanism() == Mechanism::Inject)
+            .filter(|rule| rule.mechanism() == Mechanism::Inject && rule.routing == Routing::Tunnel)
     }
 
     /// Правило для запущенного процесса по полному пути к его образу.
@@ -460,6 +510,60 @@ mod tests {
         rule.routing = Routing::Direct;
         policy.rules.push(rule);
         assert!(policy.divert_targets().is_empty());
+    }
+
+    #[test]
+    fn an_exempt_rule_is_known_but_starts_nothing() {
+        let firefox = PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe");
+        let policy = Policy {
+            rules: vec![AppRule::exempt(AppTarget::Executable(firefox.clone()))],
+            ..Policy::default()
+        };
+        assert_eq!(policy.exempt_targets(), vec![AppTarget::Executable(firefox.clone())]);
+        // Уводить нечего: движок не поднимается, и окно не должно пугать
+        // «перехват не поднят» из-за одного правила «напрямую».
+        assert!(policy.divert_targets().is_empty());
+        assert_eq!(policy.divert_rules(), 0);
+        assert!(!policy.needs_divert());
+        assert!(policy.direct_when_down().is_empty());
+        // Не правило лончера: хуков ему не ждать и «мимо туннеля» о нём не
+        // говорить.
+        assert!(policy.hook_rule_for_image(&firefox).is_none());
+        // Рядом с правилом «в VPN» движок нужен ровно одному.
+        let mut both = policy.clone();
+        both.rules.push(AppRule::tunnel_family(AppTarget::Package("Claude_1".to_owned())));
+        assert_eq!(both.divert_rules(), 1);
+        assert_eq!(both.exempt_targets().len(), 1);
+    }
+
+    #[test]
+    fn a_hand_written_exempt_rule_without_mechanism_is_not_a_launcher_rule() {
+        // Так правило «напрямую» записала бы рука или старое окно: без
+        // способа, а у `.exe` по умолчанию это путь A.
+        let text = r#"{"mode":"OnlySelected","rules":[
+            {"target":{"Executable":"C:\\Program Files\\Mozilla Firefox\\firefox.exe"},
+             "routing":"Direct","include_children":true}
+        ]}"#;
+        let policy: Policy = serde_json::from_str(text).unwrap();
+        assert_eq!(policy.rules[0].mechanism(), Mechanism::Inject);
+        assert_eq!(policy.exempt_targets().len(), 1);
+        let firefox = std::path::Path::new(r"c:\program files\mozilla firefox\FIREFOX.EXE");
+        assert!(policy.rule_for_image(firefox).is_some());
+        assert!(policy.hook_rule_for_image(firefox).is_none());
+    }
+
+    #[test]
+    fn an_exempt_rule_survives_json_round_trip() {
+        let policy = Policy {
+            rules: vec![
+                AppRule::exempt(AppTarget::Executable(PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"))),
+                AppRule::exempt(AppTarget::Package("Some.App_abc".to_owned())),
+            ],
+            ..Policy::default()
+        };
+        let back: Policy = serde_json::from_str(&serde_json::to_string(&policy).unwrap()).unwrap();
+        assert_eq!(back, policy);
+        assert!(back.rules.iter().all(|rule| rule.routing == Routing::Direct));
     }
 
     #[test]

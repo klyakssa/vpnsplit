@@ -26,6 +26,15 @@
 //! Процессы, запущенные не приложением, а по его просьбе чужой службой, в
 //! набор не попадают — это сознательно вынесено за рамки.
 //!
+//! **Правило «всегда напрямую»** (`Routing::Direct`, в коде — exempt)
+//! рвёт наследование: такой процесс и его потомки в набор не принимаются,
+//! даже если их запустил член семьи (`adopt_started`, `adopt_by_ancestry`),
+//! а уже принятые отпускаются при смене списка и при восстановлении семьи
+//! с диска (`Family::release`). Своё правило «в VPN» на файл сильнее него,
+//! правило «в VPN» на пакет — слабее (см. `Watch::own`). Путь A (хуки)
+//! политики не знает: ребёнку приложения под хуками это правило не
+//! поможет.
+//!
 //! **Если туннель пропадает, подменять адрес не на что.** Тогда пакеты
 //! наших приложений выбрасываются: приложение получает отказ в связи, а не
 //! молчаливый выход через домашний интернет. Это та же мысль, что в
@@ -291,26 +300,52 @@ impl NameOwner {
 /// политике: правило не должно прихватывать лишнее. `Needle` живёт только
 /// для опытов из консоли, где удобно написать «curl» и не искать полный
 /// путь; в бою такой цели не бывает.
+///
+/// У `Rules` два списка. `tunnel` — кого уводить. `exempt` — правила
+/// «всегда напрямую» (`Routing::Direct`): таких из-под чужих правил не
+/// брать (см. [`Watch::own`]).
 pub enum Watch {
-    Rules(Vec<AppTarget>),
+    Rules { tunnel: Vec<AppTarget>, exempt: Vec<AppTarget> },
     Needle(String),
 }
 
+/// Что процесс значит по списку сам по себе, без родителя.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum OwnRule {
+    /// Подходит правилу «в VPN» — его имя (`AppTarget::key`).
+    Tunnel(String),
+    /// Подходит правилу «всегда напрямую» — его имя.
+    Exempt(String),
+    Nothing,
+}
+
 impl Watch {
+    /// Список целей одним списком «в VPN», без правил «напрямую».
+    #[cfg(test)]
+    pub fn tunnel(targets: Vec<AppTarget>) -> Self {
+        Watch::Rules { tunnel: targets, exempt: Vec::new() }
+    }
+
     pub fn describe(&self) -> String {
+        let names = |targets: &[AppTarget]| {
+            targets.iter().map(|target| target.display_name()).collect::<Vec<_>>().join(", ")
+        };
         match self {
-            Watch::Rules(targets) if targets.is_empty() => "список пуст".to_owned(),
-            Watch::Rules(targets) => targets
-                .iter()
-                .map(|target| target.display_name())
-                .collect::<Vec<_>>()
-                .join(", "),
+            Watch::Rules { tunnel, exempt } => {
+                let mut text = if tunnel.is_empty() { "список пуст".to_owned() } else { names(tunnel) };
+                if !exempt.is_empty() {
+                    text.push_str(&format!("; всегда напрямую: {}", names(exempt)));
+                }
+                text
+            }
             Watch::Needle(needle) => format!("подстрока «{needle}»"),
         }
     }
 
+    /// Уводить некого. Правила «всегда напрямую» не в счёт: без правил
+    /// «в VPN» им не от кого отделять.
     fn is_empty(&self) -> bool {
-        matches!(self, Watch::Rules(targets) if targets.is_empty())
+        matches!(self, Watch::Rules { tunnel, .. } if tunnel.is_empty())
     }
 
     /// Надо ли спрашивать у процесса имя пакета. Это отдельный системный
@@ -318,33 +353,93 @@ impl Watch {
     /// только если в списке действительно есть пакеты.
     fn needs_package(&self) -> bool {
         match self {
-            Watch::Rules(targets) => targets.iter().any(AppTarget::needs_package),
+            Watch::Rules { tunnel, exempt } => {
+                tunnel.iter().any(AppTarget::needs_package) || exempt.iter().any(AppTarget::needs_package)
+            }
             Watch::Needle(_) => true,
         }
     }
 
-    /// Какому правилу подходит процесс — его имя для родословной. `None`
-    /// — никакому.
-    fn matching(&self, image: Option<&std::path::Path>, package: Option<&str>) -> Option<String> {
+    /// Есть ли правила «всегда напрямую». Нет — ни одной лишней проверки.
+    fn has_exempt(&self) -> bool {
+        matches!(self, Watch::Rules { exempt, .. } if !exempt.is_empty())
+    }
+
+    /// Может ли процесс с таким именем файла подойти правилу «всегда
+    /// напрямую». Дёшево: имя файла есть в событии о запуске и в снимке
+    /// даром, а путь к образу стоит открытия процесса. Правило на пакет
+    /// имени файла не знает — тогда «может».
+    fn may_exempt(&self, file_name: &str) -> bool {
+        let Watch::Rules { exempt, .. } = self else { return false };
+        let name = file_name.to_lowercase();
+        exempt.iter().any(|target| match target {
+            AppTarget::Executable(path) => {
+                path.file_name().is_some_and(|own| own.to_string_lossy().to_lowercase() == name)
+            }
+            AppTarget::Package(_) => true,
+        })
+    }
+
+    /// Что процесс значит по списку сам по себе.
+    ///
+    /// Правило на файл сильнее правила на пакет. Зачем: дети упакованного
+    /// приложения могут нести его пакет, и тогда Firefox, запущенный
+    /// помощником Claude, подходил бы пакетному правилу Claude «сам», а не
+    /// по наследству, — и правило «всегда напрямую» на `firefox.exe`
+    /// проиграло бы чужому правилу. Правило на файл называет ровно эту
+    /// программу, и выбор человека о ней точнее.
+    ///
+    /// Два правила одного вида одному процессу не подходят: правило на
+    /// путь одно (список не держит двух правил на одну цель), пакет у
+    /// процесса тоже один.
+    pub fn own(&self, image: Option<&std::path::Path>, package: Option<&str>) -> OwnRule {
         match self {
-            Watch::Rules(targets) => targets
-                .iter()
-                .find(|target| target.matches(image, package))
-                .map(AppTarget::key),
+            Watch::Rules { tunnel, exempt } => {
+                let find = |targets: &[AppTarget], by_file: bool| {
+                    targets
+                        .iter()
+                        .filter(|target| matches!(target, AppTarget::Executable(_)) == by_file)
+                        .find(|target| target.matches(image, package))
+                        .map(AppTarget::key)
+                };
+                if let Some(key) = find(tunnel, true) {
+                    OwnRule::Tunnel(key)
+                } else if let Some(key) = find(exempt, true) {
+                    OwnRule::Exempt(key)
+                } else if let Some(key) = find(tunnel, false) {
+                    OwnRule::Tunnel(key)
+                } else if let Some(key) = find(exempt, false) {
+                    OwnRule::Exempt(key)
+                } else {
+                    OwnRule::Nothing
+                }
+            }
             Watch::Needle(needle) => {
                 let hit = |text: &str| text.to_lowercase().contains(needle);
-                (image.is_some_and(|image| hit(&image.to_string_lossy()))
-                    || package.is_some_and(hit))
-                .then(|| needle.clone())
+                if image.is_some_and(|image| hit(&image.to_string_lossy())) || package.is_some_and(hit) {
+                    OwnRule::Tunnel(needle.clone())
+                } else {
+                    OwnRule::Nothing
+                }
             }
         }
     }
 
-    /// Имена всех нынешних правил: по ним при правке списка решается, кто
-    /// из родословной остаётся.
+    /// Какому правилу «в VPN» подходит процесс — его имя для родословной.
+    /// `None` — никакому, или правило «всегда напрямую» у него точнее.
+    fn matching(&self, image: Option<&std::path::Path>, package: Option<&str>) -> Option<String> {
+        match self.own(image, package) {
+            OwnRule::Tunnel(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Имена всех нынешних правил «в VPN»: по ним при правке списка
+    /// решается, кто из родословной остаётся. Правил «всегда напрямую»
+    /// здесь нет: под ними никого не бывает.
     fn rule_keys(&self) -> std::collections::HashSet<String> {
         match self {
-            Watch::Rules(targets) => targets.iter().map(AppTarget::key).collect(),
+            Watch::Rules { tunnel, .. } => tunnel.iter().map(AppTarget::key).collect(),
             Watch::Needle(needle) => std::iter::once(needle.clone()).collect(),
         }
     }
@@ -414,6 +509,34 @@ fn strangers(
             true
         })
         .collect()
+}
+
+/// Первый (ближайший к процессу) в цепочке «процесс, родитель, дед…», кого
+/// правило «всегда напрямую» запрещает брать. Всё ниже него — его потомки,
+/// и по предкам выше него их принимать нельзя.
+fn first_exempt(chain: &[u32], mut is_exempt: impl FnMut(u32) -> bool) -> Option<usize> {
+    chain.iter().position(|pid| is_exempt(*pid))
+}
+
+/// Имена образов процессов для журнала, одинаковые — вместе:
+/// «firefox.exe ×12, pingsender.exe». Завершившиеся — «образ неизвестен».
+fn image_names(pids: &[u32]) -> String {
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for pid in pids {
+        let name = proc::image_path(*pid)
+            .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "образ неизвестен".to_owned());
+        *counts.entry(name).or_default() += 1;
+    }
+    counted_names(&counts)
+}
+
+fn counted_names(counts: &std::collections::BTreeMap<String, usize>) -> String {
+    counts
+        .iter()
+        .map(|(name, count)| if *count > 1 { format!("{name} ×{count}") } else { name.clone() })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Где мы находимся относительно туннеля. Пересматривается при каждом
@@ -604,6 +727,8 @@ pub struct Stats {
     /// Пакетов наших приложений, выпущенных напрямую, пока вести их было
     /// некуда: так велит правило со снятым «блокировать, если не через VPN».
     pub bypassed: usize,
+    /// Детей наших процессов, не принятых по правилу «всегда напрямую».
+    pub exempt_refused: usize,
     /// Неудачных приёмов с ручек перехвата (кроме штатного конца при
     /// остановке). Каждый — пауза, пока пакеты ждут в очереди.
     pub recv_failures: usize,
@@ -772,6 +897,10 @@ pub struct Engine {
     store: Store,
     /// Что считать нашим. Меняется на ходу: пользователь правит список, а
     /// перехват при этом не должен прерываться.
+    ///
+    /// Замок — последний: под ним не берётся `inner` и не делается
+    /// системных вызовов (`proc::`). Его спрашивают на каждый запуск
+    /// процесса в системе, и держать его дольше сравнения строк нельзя.
     watch: Mutex<Watch>,
     /// Домашний адрес и адрес туннеля — или их отсутствие.
     place: Mutex<Place>,
@@ -1539,6 +1668,12 @@ impl Engine {
                     stats.bypassed
                 ));
             }
+            if stats.exempt_refused > 0 {
+                line.push_str(&format!(
+                    "; не принято из-под правил по «всегда напрямую» {}",
+                    stats.exempt_refused
+                ));
+            }
             line
         };
         let names = {
@@ -1567,7 +1702,7 @@ impl Engine {
     /// после правки списка в ней могли остаться потоки процессов, которые
     /// больше не наши.
     fn reseed(&self) -> (usize, usize) {
-        let (mut fresh, taken) = self.fresh_family();
+        let (mut fresh, lines, taken) = self.fresh_family();
         let rules = self.watch.lock().unwrap_or_else(|e| e.into_inner()).rule_keys();
         let result = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1581,14 +1716,19 @@ impl Engine {
             // не помнит умерших, и всё, что запущено запускателем из
             // списка, при первой же правке выпало бы из туннеля.
             inner.family.keep_rules(|rule| rules.contains(rule));
+            // И те, кого теперь запрещает правило «всегда напрямую», —
+            // вместе с потомками. До `absorb`: снимок их уже не взял, а
+            // прежние записи о них надо снять.
+            let released = inner.family.release(&lines);
             // Системный вызов под замком — только при споре о номере, а
             // это редкость.
             let came = inner.family.absorb(fresh, proc::created);
             let Inner { table, family } = &mut *inner;
             let dropped = table.forget_unless(|pid| family.contains(pid));
-            (family.len(), dropped, came)
+            (family.len(), dropped, came, released)
         };
-        let (members, dropped, came) = result;
+        let (members, dropped, came, released) = result;
+        self.note_released(&released);
         // Список изменился — прежние решения «наш ли заказчик имени» могли
         // устареть в обе стороны.
         self.name_verdicts.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1835,15 +1975,26 @@ impl Engine {
     }
 
     /// Процессы, уже запущенные к этому моменту, и их потомки. Их самих
-    /// иначе не узнать: события запуска мы пропустили. Второе — когда
-    /// сделан снимок (см. `drop_stopped`).
-    fn fresh_family(&self) -> (flows::Family, Instant) {
+    /// иначе не узнать: события запуска мы пропустили. Второе — кого
+    /// отпускают правила «всегда напрямую» (`flows::exempt_lines`): их
+    /// прежние записи `reseed` снимет. Третье — когда сделан снимок (см.
+    /// `drop_stopped`).
+    fn fresh_family(&self) -> (flows::Family, std::collections::HashMap<u32, Option<u64>>, Instant) {
         let taken = Instant::now();
         let snapshot = proc::parents();
         let mut family = flows::Family::default();
+        let mut roots = std::collections::HashSet::new();
+        let mut own_tunnel = std::collections::HashSet::new();
         for (pid, parent, _) in &snapshot {
-            if let Some(rule) = self.rule_for(*pid) {
-                family.started_at(*pid, *parent, Some(&rule), proc::created(*pid));
+            match self.own_of(*pid) {
+                OwnRule::Tunnel(rule) => {
+                    family.started_at(*pid, *parent, Some(&rule), proc::created(*pid));
+                    own_tunnel.insert(*pid);
+                }
+                OwnRule::Exempt(_) => {
+                    roots.insert(*pid);
+                }
+                OwnRule::Nothing => {}
             }
         }
         // Снимок для родословной годится именно здесь: родители живы,
@@ -1851,8 +2002,37 @@ impl Engine {
         // того случая, когда всё-таки успели, защищает сверка времени
         // создания внутри `grow`.
         let pairs: Vec<(u32, u32)> = snapshot.iter().map(|(pid, parent, _)| (*pid, *parent)).collect();
-        family.grow(&pairs, proc::created);
-        (family, taken)
+        let lines = if roots.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            flows::exempt_lines(&pairs, &roots, proc::created, |pid| own_tunnel.contains(&pid))
+        };
+        family.grow_except(&pairs, proc::created, |pid| lines.contains_key(&pid));
+        (family, lines, taken)
+    }
+
+    /// Отпущенные правилами «всегда напрямую»: их счёт — в итог прежнего
+    /// правила (их соединения и правда шли через VPN под ним), и строка в
+    /// журнал. Потоки их `reseed` уже выбросил из таблицы: соединения,
+    /// уведённые в VPN, оборвутся, и программа переподключится напрямую —
+    /// продолжить их домашним адресом нельзя, они открыты с адреса туннеля.
+    fn note_released(&self, released: &[(u32, String)]) {
+        if released.is_empty() {
+            return;
+        }
+        for (pid, rule) in released {
+            let traffic = self.seen.lock().unwrap_or_else(|e| e.into_inner()).remove(pid);
+            if let Some(traffic) = traffic {
+                self.finish(*pid, rule, traffic);
+            }
+        }
+        let pids: Vec<u32> = released.iter().map(|(pid, _)| *pid).collect();
+        self.store.log(&format!(
+            "путь B: по правилам «всегда напрямую» отпущено из туннеля процессов {} ({}); их \
+             соединения через VPN оборвутся, и программа переподключится напрямую",
+            released.len(),
+            image_names(&pids)
+        ));
     }
 
     /// Кто под присмотром прямо сейчас — чтобы записать перед остановкой
@@ -1915,21 +2095,37 @@ impl Engine {
             return;
         }
         let rules = self.watch.lock().unwrap_or_else(|e| e.into_inner()).rule_keys();
-        let pairs: Vec<(u32, u32)> =
-            proc::parents().into_iter().map(|(pid, parent, _)| (pid, parent)).collect();
+        let snapshot = proc::parents();
+        let pairs: Vec<(u32, u32)> = snapshot.iter().map(|(pid, parent, _)| (*pid, *parent)).collect();
+        // Запись прежней версии могла запомнить под чужим правилом то, что
+        // теперь «всегда напрямую», — Firefox под правилом Claude. Такие
+        // возвращаться не должны, их потомки тоже.
+        let lines = self.exempt_lines_now(&snapshot, &pairs);
         // Системные вызовы под замком здесь допустимы: перехват ещё не
         // начат, и замок никому, кроме нас, не нужен.
-        let (back, grown, total) = {
+        let (back, grown, released, total) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let back = inner.family.restore(remembered, proc::created, |rule| rules.contains(rule));
-            let grown = inner.family.grow(&pairs, proc::created);
-            (back, grown, inner.family.len())
+            let released = inner.family.release(&lines);
+            let grown = inner.family.grow_except(&pairs, proc::created, |pid| lines.contains_key(&pid));
+            (back, grown, released, inner.family.len())
         };
+        let back = back.saturating_sub(released.len());
         self.store.log(&format!(
             "путь B: {whence} возвращено под присмотр {back} из {} \
              процессов (прочие завершились, сняты правилом или найдены и без записи), ещё \
-             {grown} — их потомки, родившиеся за это время; всего под присмотром {total}",
-            remembered.len()
+             {grown} — их потомки, родившиеся за это время; всего под присмотром {total}{}",
+            remembered.len(),
+            if released.is_empty() {
+                String::new()
+            } else {
+                let pids: Vec<u32> = released.iter().map(|(pid, _)| *pid).collect();
+                format!(
+                    "; не возвращено по правилам «всегда напрямую» {} ({})",
+                    released.len(),
+                    image_names(&pids)
+                )
+            }
         ));
         self.announce();
         self.learn_members();
@@ -1962,6 +2158,124 @@ impl Engine {
         let package = if needs_package { proc::package_family(pid) } else { None };
         let watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
         watch.matching(image, package.as_deref())
+    }
+
+    /// Что процесс значит по списку сам по себе: правило «в VPN», «всегда
+    /// напрямую» или ничего. Системных вызовов столько же, сколько у
+    /// `rule_for`: путь к образу и, если в списке есть пакеты, имя пакета.
+    fn own_of(&self, pid: u32) -> OwnRule {
+        let needs_package = {
+            let watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+            if watch.is_empty() {
+                return OwnRule::Nothing;
+            }
+            watch.needs_package()
+        };
+        let image = proc::image_path(pid);
+        let package = if needs_package { proc::package_family(pid) } else { None };
+        self.watch.lock().unwrap_or_else(|e| e.into_inner()).own(image.as_deref(), package.as_deref())
+    }
+
+    /// Правило «всегда напрямую», которое у процесса точнее правила «в
+    /// VPN» (`Watch::own`). Без таких правил в списке — ни одного вызова.
+    fn exempt_of(&self, pid: u32, image: Option<&std::path::Path>) -> Option<String> {
+        let needs_package = {
+            let watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+            if !watch.has_exempt() {
+                return None;
+            }
+            watch.needs_package()
+        };
+        let package = if needs_package { proc::package_family(pid) } else { None };
+        match self.watch.lock().unwrap_or_else(|e| e.into_inner()).own(image, package.as_deref()) {
+            OwnRule::Exempt(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Ребёнок нашего процесса, которого правило «всегда напрямую»
+    /// запрещает брать: имя правила и путь к образу.
+    ///
+    /// Зовётся на запуск каждого ребёнка члена родословной, поэтому
+    /// сначала даром: есть ли такие правила вообще и подходит ли им имя
+    /// файла из события. Только при совпадении открывается процесс. Если
+    /// правило «напрямую» стоит на пакет, имя файла ничего не говорит, и
+    /// у каждого ребёнка спрашивается пакет — цена такого правила.
+    /// Процесс, умерший до события, проверить тогда не на чем, и он
+    /// принимается: ошибка в сторону VPN.
+    fn exempt_child(&self, pid: u32, event_image: Option<&str>) -> Option<(String, Option<std::path::PathBuf>)> {
+        {
+            let watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+            if !watch.has_exempt() {
+                return None;
+            }
+            if let Some(name) = event_image.and_then(|path| path.rsplit('\\').next()) {
+                if !watch.may_exempt(name) {
+                    return None;
+                }
+            }
+        }
+        let image = proc::image_path(pid).or_else(|| event_image.and_then(vpnsplit_net::devpath::to_dos));
+        let key = self.exempt_of(pid, image.as_deref())?;
+        Some((key, image))
+    }
+
+    /// Кого правила «всегда напрямую» отпускают по снимку: процессы с
+    /// таким правилом и их потомки (`flows::exempt_lines`). Без таких
+    /// правил — пусто и без единого вызова; с ними путь к образу
+    /// спрашивается только у тех, чьё имя файла подходит.
+    fn exempt_lines_now(
+        &self,
+        snapshot: &[(u32, u32, String)],
+        pairs: &[(u32, u32)],
+    ) -> std::collections::HashMap<u32, Option<u64>> {
+        let candidates: Vec<u32> = {
+            let watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+            if !watch.has_exempt() {
+                return std::collections::HashMap::new();
+            }
+            snapshot.iter().filter(|(_, _, name)| watch.may_exempt(name)).map(|(pid, _, _)| *pid).collect()
+        };
+        let roots: std::collections::HashSet<u32> = candidates
+            .into_iter()
+            .filter(|pid| self.exempt_of(*pid, proc::image_path(*pid).as_deref()).is_some())
+            .collect();
+        if roots.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        flows::exempt_lines(pairs, &roots, proc::created, |pid| self.rule_for(pid).is_some())
+    }
+
+    /// Ребёнок нашего процесса не принят: у него своё правило «всегда
+    /// напрямую». Запись о нём снимается (`Own::Exempt`), в журнал — строка;
+    /// после пятидесятой — каждая сотая, чтобы помощник, запускающий такую
+    /// программу раз в секунду, не забил журнал.
+    fn refuse_exempt(
+        &self,
+        pid: u32,
+        parent: u32,
+        rule: &str,
+        exempt: &str,
+        image: Option<&std::path::Path>,
+        born: Option<u64>,
+    ) {
+        let born = born.or_else(|| proc::created(pid));
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).family.started_as(pid, parent, flows::Own::Exempt, born);
+        let refused = {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.exempt_refused += 1;
+            stats.exempt_refused
+        };
+        if refused <= 50 || refused % 100 == 0 {
+            let name = image
+                .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "образ неизвестен".to_owned());
+            self.store.log(&format!(
+                "путь B: процесс {pid} ({name}) запущен из-под правила {rule}, но у него своё правило \
+                 «всегда напрямую» ({exempt}) — в туннель не принят, его потомки тоже{}",
+                if refused == 50 { "; дальше такие строки — каждая сотая" } else { "" }
+            ));
+        }
     }
 
     fn place(&self) -> Place {
@@ -2684,6 +2998,17 @@ impl Engine {
             }
             None => None,
         };
+        // Своё правило «всегда напрямую» сильнее унаследованного: так
+        // Firefox, запущенный помощником приложения из списка, не уходит в
+        // VPN на всю свою жизнь. Проверка — только у детей наших процессов:
+        // кто не наследует, берётся лишь по своему правилу, а
+        // `rule_for_image` правило «напрямую» уже учитывает (`Watch::own`).
+        if let Some(rule) = &inherited {
+            if let Some((exempt, image)) = self.exempt_child(pid, event_image) {
+                self.refuse_exempt(pid, parent, rule, &exempt, image.as_deref(), born);
+                return None;
+            }
+        }
         let mut image = None;
         let mut gone = false;
         let rule = match inherited {
@@ -4268,6 +4593,8 @@ impl Engine {
         let snapshot = proc::parents();
         let parent_of: std::collections::HashMap<u32, u32> =
             snapshot.iter().map(|(p, parent, _)| (*p, *parent)).collect();
+        let names: std::collections::HashMap<u32, &str> =
+            snapshot.iter().map(|(p, _, name)| (*p, name.as_str())).collect();
 
         // Цепочка от процесса к его предкам. Шагов немного: это защита от
         // кольца в данных, а не ограничение глубины родословной.
@@ -4304,6 +4631,25 @@ impl Engine {
             });
 
             let Some((at, rule, kept)) = found else { return false };
+            // Процесс с правилом «всегда напрямую» цепочку режет: всё ниже
+            // него — его потомки, и по предкам выше их не брать. Ищется
+            // ближайший к процессу такой: ниже него — ниже их всех. Сначала
+            // даром, по имени файла из снимка; путь — только при совпадении.
+            let exempt_at = first_exempt(&chain[..=at], |p| {
+                let maybe = names.get(&p).is_some_and(|name| {
+                    self.watch.lock().unwrap_or_else(|e| e.into_inner()).may_exempt(name)
+                });
+                maybe && self.exempt_of(p, proc::image_path(p).as_deref()).is_some()
+            });
+            if let Some(cut) = exempt_at {
+                if cut == 0 {
+                    // Сам процесс — с таким правилом: не наш. Его событие о
+                    // запуске, если придёт, решит так же.
+                    return false;
+                }
+                chain.truncate(cut);
+                continue;
+            }
             let born: Vec<Option<u64>> = chain[..=at].iter().map(|p| proc::created(*p)).collect();
             // Номер предка-члена уже у другого процесса: прежний умер, а
             // событие о его завершении потерялось. Этот предок не наш.
@@ -5498,6 +5844,97 @@ mod tests {
         // Замкнувшаяся цепочка номеров не вешает разбор.
         let looped: HashMap<u32, u32> = [(5, 6), (6, 5)].into_iter().collect();
         assert_eq!(strangers(&[5], &looped, |_| false), vec![5]);
+    }
+
+    fn firefox() -> AppTarget {
+        AppTarget::Executable(std::path::PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"))
+    }
+
+    fn rules_with_firefox_exempt() -> Watch {
+        Watch::Rules {
+            tunnel: vec![
+                AppTarget::Package("Claude_pzs8sxrjxfjjc".to_owned()),
+                AppTarget::Executable(std::path::PathBuf::from(r"C:\Apps\Code\Code.exe")),
+            ],
+            exempt: vec![firefox(), AppTarget::Package("Some.Viewer_1".to_owned())],
+        }
+    }
+
+    #[test]
+    fn a_rule_on_the_file_beats_a_rule_on_the_package() {
+        let watch = rules_with_firefox_exempt();
+        let ff = std::path::Path::new(r"c:\program files\mozilla firefox\FIREFOX.EXE");
+        // Firefox, запущенный упакованным приложением, может нести его пакет:
+        // правило «напрямую» на сам файл всё равно точнее.
+        assert_eq!(watch.own(Some(ff), Some("claude_pzs8sxrjxfjjc")), OwnRule::Exempt(firefox().key()));
+        assert_eq!(watch.matching(Some(ff), Some("claude_pzs8sxrjxfjjc")), None);
+        // Сам Claude — в VPN, как и был.
+        let claude = std::path::Path::new(r"C:\Program Files\WindowsApps\Claude\claude.exe");
+        assert_eq!(watch.own(Some(claude), Some("Claude_pzs8sxrjxfjjc")), OwnRule::Tunnel("pkg:claude_pzs8sxrjxfjjc".to_owned()));
+        // Правило «в VPN» на файл сильнее правила «напрямую» на пакет.
+        let code = std::path::Path::new(r"C:\Apps\Code\Code.exe");
+        assert_eq!(watch.own(Some(code), Some("Some.Viewer_1")), OwnRule::Tunnel(format!("exe:{}", r"c:\apps\code\code.exe")));
+        // Пакет «напрямую» без правила на файл — «напрямую».
+        assert!(matches!(watch.own(Some(std::path::Path::new(r"C:\v.exe")), Some("some.viewer_1")), OwnRule::Exempt(_)));
+        assert_eq!(watch.own(Some(std::path::Path::new(r"C:\other.exe")), None), OwnRule::Nothing);
+    }
+
+    #[test]
+    fn exempt_rules_are_not_rules_to_keep_anybody_under() {
+        let watch = rules_with_firefox_exempt();
+        let keys = watch.rule_keys();
+        assert_eq!(keys.len(), 2);
+        assert!(!keys.contains(&firefox().key()));
+        assert!(watch.has_exempt() && watch.needs_package() && !watch.is_empty());
+        // Одни правила «напрямую» — уводить некого.
+        let alone = Watch::Rules { tunnel: Vec::new(), exempt: vec![firefox()] };
+        assert!(alone.is_empty());
+        // Опыт из консоли «напрямую» не знает.
+        let needle = Watch::Needle("curl".to_owned());
+        assert!(!needle.has_exempt() && !needle.may_exempt("curl.exe"));
+        assert!(!Watch::tunnel(vec![firefox()]).has_exempt());
+    }
+
+    #[test]
+    fn the_file_name_tells_cheaply_who_may_be_exempt() {
+        let only_files = Watch::Rules { tunnel: Vec::new(), exempt: vec![firefox()] };
+        assert!(only_files.may_exempt("Firefox.EXE"));
+        assert!(!only_files.may_exempt("firefox-helper.exe"));
+        assert!(!only_files.may_exempt("chrome.exe"));
+        // Правило на пакет имени файла не знает — проверять приходится всех.
+        assert!(rules_with_firefox_exempt().may_exempt("chrome.exe"));
+    }
+
+    #[test]
+    fn the_target_line_names_exempt_rules() {
+        let line = rules_with_firefox_exempt().describe();
+        assert!(line.starts_with("Claude_pzs8sxrjxfjjc, Code.exe"), "{line}");
+        assert!(line.contains("всегда напрямую: firefox.exe, Some.Viewer_1"), "{line}");
+        let empty = Watch::Rules { tunnel: Vec::new(), exempt: vec![firefox()] }.describe();
+        assert_eq!(empty, "список пуст; всегда напрямую: firefox.exe");
+        assert_eq!(Watch::tunnel(Vec::new()).describe(), "список пуст");
+    }
+
+    #[test]
+    fn an_exempt_process_cuts_the_chain_of_ancestors() {
+        // Цепочка «процесс, родитель, дед…»: вкладка, Firefox, помощник,
+        // приложение из списка.
+        let chain = [400, 300, 200, 100];
+        assert_eq!(first_exempt(&chain, |pid| pid == 300), Some(1));
+        // Ближайший к процессу из нескольких — ниже него ниже их всех.
+        assert_eq!(first_exempt(&chain, |pid| pid == 300 || pid == 200), Some(1));
+        // Сам процесс — «напрямую».
+        assert_eq!(first_exempt(&chain, |pid| pid == 400), Some(0));
+        assert_eq!(first_exempt(&chain, |_| false), None);
+    }
+
+    #[test]
+    fn names_for_the_journal_are_counted() {
+        let counts = std::collections::BTreeMap::from([
+            ("firefox.exe".to_owned(), 12),
+            ("pingsender.exe".to_owned(), 1),
+        ]);
+        assert_eq!(counted_names(&counts), "firefox.exe ×12, pingsender.exe");
     }
 
     #[test]

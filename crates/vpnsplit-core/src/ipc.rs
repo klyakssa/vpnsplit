@@ -420,6 +420,12 @@ pub struct Status {
     /// делает выбор недоступным, а не обещает того, чего не будет.
     #[serde(default)]
     pub per_rule_block: bool,
+    /// Служба исполняет правила «всегда напрямую» (`Routing::Direct`): не
+    /// берёт такие программы из-под чужих правил. Ложь — служба старее:
+    /// правило она сохранит, но Firefox, запущенный приложением из списка,
+    /// всё равно уведёт в VPN. Окно тогда такой выбор не предлагает.
+    #[serde(default)]
+    pub exempt_rules: bool,
 }
 
 /// Обновления глазами службы — для окна «Настройки…».
@@ -629,6 +635,7 @@ impl Default for Status {
             divert_restarted: None,
             updates: None,
             per_rule_block: false,
+            exempt_rules: false,
         }
     }
 }
@@ -829,9 +836,13 @@ mod tests {
         )
         .unwrap();
         assert!(!status.per_rule_block);
+        // Правил «всегда напрямую» старая служба не исполняет — окно их не
+        // предложит.
+        assert!(!status.exempt_rules);
         // Новая — туда и обратно, одной строкой.
         let rule = RuleTraffic { direct: 3, direct_epoch: 1_764_500_000_000, bypass: 2, ..rule };
-        let status = Status { traffic: vec![rule], per_rule_block: true, ..Status::default() };
+        let status =
+            Status { traffic: vec![rule], per_rule_block: true, exempt_rules: true, ..Status::default() };
         let text = serde_json::to_string(&status).unwrap();
         assert!(!text.contains('\n'), "{text}");
         assert_eq!(serde_json::from_str::<Status>(&text).unwrap(), status);

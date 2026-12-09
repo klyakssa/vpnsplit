@@ -113,10 +113,11 @@ impl Foreign {
 /// Принять ли политику от клиента без повышенных прав. `sid` — его SID;
 /// `None` — не узнали, и тогда чужими считаются все профили.
 ///
-/// Проверяются только новые и изменённые правила на `.exe`. Пакеты Store
-/// опознаются по имени семейства, и пути у них нет.
+/// Проверяются только новые и изменённые правила «в VPN» на `.exe`
+/// (`checked`). Пакеты Store опознаются по имени семейства, и пути у них
+/// нет.
 pub fn admit(new: &Policy, current: &Policy, places: &Places, sid: Option<&str>) -> Result<(), String> {
-    for rule in fresh(new, current) {
+    for rule in checked(new, current) {
         let AppTarget::Executable(path) = &rule.target else { continue };
         if let Some(foreign) = foreign(path, places, sid) {
             // Сетевой программе окно администратора почти не поможет:
@@ -140,6 +141,15 @@ pub fn admit(new: &Policy, current: &Policy, places: &Places, sid: Option<&str>)
 /// Правила, которых в текущей политике нет в точности такими же.
 pub fn fresh<'a>(new: &'a Policy, current: &'a Policy) -> impl Iterator<Item = &'a AppRule> + 'a {
     new.rules.iter().filter(move |rule| !current.rules.contains(rule))
+}
+
+/// Новые и изменённые правила, которым нужна проверка прав: только «в
+/// VPN». Правило «всегда напрямую» запретов WFP не ставит, файла не
+/// открывает и только выводит программу из туннеля — а снять правило из
+/// списка и так можно без прав. Превращение его в «в VPN» — изменённое
+/// правило, и оно проверяется как обычно.
+pub fn checked<'a>(new: &'a Policy, current: &'a Policy) -> impl Iterator<Item = &'a AppRule> + 'a {
+    fresh(new, current).filter(|rule| rule.routing == vpnsplit_core::Routing::Tunnel)
 }
 
 /// Чья это программа, если не только того, кто просит.
@@ -645,6 +655,21 @@ mod tests {
         let package = AppRule::tunnel(AppTarget::Package("Some.App_abc".to_owned()));
         let new = Policy { rules: vec![package], ..Policy::default() };
         assert_eq!(admit(&new, &Policy::default(), &places(), Some(ME)), Ok(()));
+    }
+
+    #[test]
+    fn a_direct_rule_needs_no_rights_but_turning_it_into_tunnel_does() {
+        // Программа другого пользователя: в VPN её без прав не добавить.
+        let target = AppTarget::Executable(PathBuf::from(r"C:\Users\Other\AppData\Local\app.exe"));
+        let direct = AppRule::exempt(target.clone());
+        let with_direct = Policy { rules: vec![direct], ..Policy::default() };
+        // «Всегда напрямую» только выводит из туннеля — прав не нужно.
+        assert_eq!(admit(&with_direct, &Policy::default(), &places(), Some(ME)), Ok(()));
+        assert_eq!(checked(&with_direct, &Policy::default()).count(), 0);
+        // А превратить его в «в VPN» — изменённое правило, проверка как всегда.
+        let tunnel = Policy { rules: vec![AppRule::tunnel_family(target)], ..Policy::default() };
+        let refused = admit(&tunnel, &with_direct, &places(), Some(ME)).unwrap_err();
+        assert!(refused.contains("app.exe") && refused.contains("другого пользователя"), "{refused}");
     }
 
     #[test]

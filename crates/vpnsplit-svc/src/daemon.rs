@@ -351,6 +351,20 @@ fn closed_to(state: &State, outage: bool, learned: &crate::store::Learned) -> (O
         // Одна программа может прийти и как цель правила, и как виденная.
         let mut seen = HashSet::new();
         apps.retain(|app| seen.insert(app.to_string_lossy().to_lowercase()));
+        // Программа со своим правилом «всегда напрямую», выученная под
+        // чужим до того, как правило появилось, — не закрывается: путь B
+        // её и так бы не повёл. `standing_apps` её забудет, но запреты
+        // простоя могут понадобиться раньше.
+        let exempt: HashSet<String> = state
+            .policy
+            .exempt_targets()
+            .into_iter()
+            .filter_map(|target| match target {
+                vpnsplit_core::AppTarget::Executable(path) => Some(path.to_string_lossy().to_lowercase()),
+                vpnsplit_core::AppTarget::Package(_) => None,
+            })
+            .collect();
+        apps.retain(|app| !exempt.contains(&app.to_string_lossy().to_lowercase()));
     }
     let closure = if down {
         Some(Closure::TunnelDown)
@@ -1335,7 +1349,7 @@ impl Shared {
     /// больше нет, и тех, кого под правилом давно не видели, — чтобы такие
     /// записи не доживали до следующего старта службы.
     fn standing_apps(&self) -> Vec<std::path::PathBuf> {
-        let (mut apps, rules, open) = {
+        let (mut apps, rules, open, exempt) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let apps: Vec<std::path::PathBuf> = state
                 .policy
@@ -1359,21 +1373,45 @@ impl Shared {
             // есть, и выбор могут вернуть), но под запреты не идут.
             let open: std::collections::HashSet<String> =
                 state.policy.direct_when_down().into_iter().collect();
-            (apps, rules, open)
+            // Программы «всегда напрямую», выученные раньше под чужим
+            // правилом (Firefox, запущенный из Claude), забываются: закрывать
+            // им сеть на время простоя — против прямо сказанного.
+            let exempt: std::collections::HashSet<String> = state
+                .policy
+                .exempt_targets()
+                .into_iter()
+                .filter_map(|target| match target {
+                    vpnsplit_core::AppTarget::Executable(path) => Some(path.to_string_lossy().to_lowercase()),
+                    vpnsplit_core::AppTarget::Package(_) => None,
+                })
+                .collect();
+            (apps, rules, open, exempt)
         };
         // Кто работает под правилами прямо сейчас — у тех день обновится до
         // чистки по сроку: программа, запущенная месяц назад и с тех пор
         // не перезапускавшаяся, движком больше не сообщается, но она здесь.
         // Движок спрашивается без замка `learned`.
         let alive = self.policy_engine().map(|engine| engine.member_images()).unwrap_or_default();
-        let (unruled, known) = {
+        let (unruled, known, released) = {
             let mut learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
             let before = learned.len();
             learned.retain(|rule, _| rules.contains(rule));
+            let released = crate::store::forget_images(&mut learned, &exempt);
             let known: Vec<std::path::PathBuf> =
                 learned.values().flat_map(|images| images.values().map(|image| image.path.clone())).collect();
-            (learned.len() != before, known)
+            (learned.len() != before || !released.is_empty(), known, released)
         };
+        if !released.is_empty() {
+            let lines: Vec<String> = released
+                .iter()
+                .map(|(rule, path)| format!("{} (правило {rule})", path.display()))
+                .collect();
+            self.store.log(&format!(
+                "виденные программы: по правилам «всегда напрямую» забыто {}: {} — на время простоя службы сеть им больше не закрывается",
+                released.len(),
+                lines.join(", ")
+            ));
+        }
         // Файлы проверяются без замка `learned`: его на каждый запуск
         // процесса в системе спрашивает поток ETW. Несколько сотен
         // `exists` — миллисекунды, но держать его столько незачем.
@@ -2175,6 +2213,7 @@ impl Shared {
             divert_restarted,
             updates: Some(updates),
             per_rule_block: true,
+            exempt_rules: true,
         };
         drop(state);
         // DNS подключения — для лончера: он передаст его hook.dll. В
@@ -2301,9 +2340,14 @@ impl Shared {
         if shared.leaving.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
-        let (targets, mode, open) = {
+        let (targets, exempt, mode, open) = {
             let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            (state.policy.divert_targets(), state.policy.mode, state.policy.direct_when_down())
+            (
+                state.policy.divert_targets(),
+                state.policy.exempt_targets(),
+                state.policy.mode,
+                state.policy.direct_when_down(),
+            )
         };
         if mode != vpnsplit_core::Mode::OnlySelected && !targets.is_empty() {
             // Молчать здесь нельзя: пользователь считал бы, что защита
@@ -2352,7 +2396,9 @@ impl Shared {
             return shared.set_outage(false);
         }
 
-        let watch = crate::redirect::Watch::Rules(targets);
+        // Правила «всегда напрямую» — вторым списком: движок не берёт такие
+        // программы из-под чужих правил, а уже взятые отпускает.
+        let watch = crate::redirect::Watch::Rules { tunnel: targets, exempt };
         // Номер поломки, если сломанный движок заменяется здесь же.
         let mut retired = None;
         // Менялся ли простой за этот вызов (см. возвращаемое значение).
@@ -3810,7 +3856,7 @@ fn handle(mut connection: Connection, shared: Arc<Shared>, watch: &Watch, first:
 /// новых правил на `.exe` её не требует.
 fn admit_policy(connection: &Connection, shared: &Shared, policy: &Policy) -> Result<(), String> {
     let current = shared.state.lock().unwrap_or_else(|e| e.into_inner()).policy.clone();
-    let checked = crate::rights::fresh(policy, &current)
+    let checked = crate::rights::checked(policy, &current)
         .any(|rule| matches!(rule.target, vpnsplit_core::AppTarget::Executable(_)));
     if !checked {
         return Ok(());
@@ -4290,6 +4336,9 @@ mod tests {
             image(r"C:\Apps\game.exe"),
             // Та же программа, что и цель правила, — один запрет, не два.
             image(r"c:\apps\LAUNCHER.exe"),
+            // Выучен под чужим правилом, а теперь у него своё «всегда
+            // напрямую» — не закрывается.
+            image(r"C:\Apps\Direct.exe"),
         ]);
         learned.entry(open.target.key()).or_default().extend([image(r"C:\Apps\open-child.exe")]);
         let up = TunnelState::Up(TunnelInfo {

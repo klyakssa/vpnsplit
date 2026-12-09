@@ -154,6 +154,11 @@ const ID_LANE_FIRST: u32 = 4201;
 /// Строка «Блокировать, если не через VPN» в том же меню — выше номеров
 /// подключений (их не больше `VPN_MENU_LIMIT`).
 const ID_LANE_BLOCK: u32 = 4300;
+/// Строка «Всегда напрямую» в том же меню.
+const ID_LANE_EXEMPT: u32 = 4301;
+/// Строки меню кнопки «Добавить…».
+const ID_ADD_TUNNEL: u32 = 4901;
+const ID_ADD_EXEMPT: u32 = 4902;
 /// Больше подключений в меню не показываем: столько не бывает, а номера
 /// строк не должны налезать друг на друга.
 const VPN_MENU_LIMIT: usize = 32;
@@ -350,6 +355,10 @@ pub struct App {
     /// Служба знает выбор «блокировать, если не через VPN». Старая его при
     /// сохранении выбросит — тогда галочка в меню серая.
     per_rule_block: bool,
+    /// Служба знает правило «всегда напрямую» (`Status::exempt_rules`).
+    /// Старая сохранит его, но вслед за родителем всё равно уведёт в VPN —
+    /// тогда такого выбора в окне нет.
+    exempt_known: bool,
 }
 
 /// Окно и всё, что ему нужно, когда `App` занят.
@@ -667,6 +676,7 @@ impl App {
             asked_moves: HashMap::new(),
             ballooned: HashMap::new(),
             per_rule_block: false,
+            exempt_known: false,
         }
     }
 
@@ -1362,10 +1372,9 @@ impl App {
             EnableWindow(self.vpn_button, self.linked as i32);
             // Настройки помнит служба: без неё показывать нечего.
             EnableWindow(self.settings, self.linked as i32);
-            // Подключение выбирают тому, что идёт в VPN; правилу «напрямую»
-            // выбирать нечего.
-            let led = chosen.is_some_and(|rule| rule.routing == Routing::Tunnel);
-            EnableWindow(self.lane_button, (self.linked && led) as i32);
+            // «Куда…» есть у любого правила: у правила «всегда напрямую» там
+            // же его возвращают в VPN.
+            EnableWindow(self.lane_button, (self.linked && chosen.is_some()) as i32);
             EnableWindow(self.del, (self.linked && chosen.is_some()) as i32);
             // Ярлык делается и при опущенном туннеле: это просто файл на
             // рабочем столе, туннель понадобится потом, при запуске.
@@ -1452,6 +1461,16 @@ impl App {
                 AppTarget::Executable(path) => path.display().to_string(),
                 AppTarget::Package(pfn) => format!("пакет {pfn}"),
             };
+            // Правило «всегда напрямую» служба не ведёт — так и задумано,
+            // тревожиться не о чем.
+            if rule.routing == Routing::Direct {
+                list::push(
+                    self.list,
+                    row as i32,
+                    &[self.shown_name(&rule.target), exempt_state(self.linked).to_owned(), routing, path],
+                );
+                continue;
+            }
             // У правил «приложение и все его потомки» хуков нет: их ведёт
             // перехват, и служба говорит, под какими из них сейчас есть
             // процессы.
@@ -1561,7 +1580,7 @@ impl App {
             self.drop_store_wait();
         }
         match id {
-            IDC_ADD => self.add_app(),
+            IDC_ADD => self.add_menu(),
             IDC_STORE => {
                 // Меню откроется по ответу рабочего потока на это нажатие
                 // (`store_wanted`): оболочка и обход процессов — сотни
@@ -1618,6 +1637,74 @@ impl App {
             AppRule::tunnel(target)
         });
         self.set_hint(&format!("добавляю {}…", path.display()), false);
+        svc::save_policy(Target::new(self.hwnd), policy);
+    }
+
+    /// Меню кнопки «Добавить…»: в VPN или «всегда напрямую». Служба, которая
+    /// правила «напрямую» не знает, меню не получает — сразу выбор файла,
+    /// как раньше.
+    fn add_menu(&mut self) {
+        if !self.exempt_known {
+            self.add_app();
+            return;
+        }
+        let chosen = unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            AppendMenuW(menu, MF_STRING, ID_ADD_TUNNEL as usize, wide("В VPN: выбрать программу…").as_ptr());
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_ADD_EXEMPT as usize,
+                wide("Всегда напрямую: выбрать программу…").as_ptr(),
+            );
+            AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED,
+                0,
+                wide("«Всегда напрямую» — даже если её запустит приложение из списка").as_ptr(),
+            );
+            let mut rect: RECT = std::mem::zeroed();
+            GetWindowRect(self.add, &mut rect);
+            let chosen = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                rect.left,
+                rect.top,
+                0,
+                self.hwnd,
+                std::ptr::null(),
+            );
+            DestroyMenu(menu);
+            chosen as u32
+        };
+        match chosen {
+            ID_ADD_TUNNEL => self.add_app(),
+            ID_ADD_EXEMPT => self.add_exempt_app(),
+            _ => {}
+        }
+    }
+
+    /// Добавить программу, которая всегда ходит напрямую: ни она, ни её
+    /// потомки не уходят в VPN вслед за приложением из списка, которое её
+    /// запустило. Правило — сразу `AppRule::exempt`, без промежуточного «в
+    /// VPN»: уже уведённая программа на миг не должна попасть туда снова.
+    fn add_exempt_app(&mut self) {
+        let Some(path) = self.pick_file() else { return };
+        let target = AppTarget::Executable(path.clone());
+        self.catch_up_policy();
+        if self.policy.rules.iter().any(|rule| rule.target.key() == target.key()) {
+            self.set_hint(
+                &format!("{} уже в списке — выбери «Всегда напрямую» кнопкой «Куда…»", target.display_name()),
+                false,
+            );
+            return;
+        }
+        let mut policy = self.policy.clone();
+        policy.rules.push(AppRule::exempt(target));
+        self.set_hint(&format!("{}: всегда напрямую…", path.display()), false);
         svc::save_policy(Target::new(self.hwnd), policy);
     }
 
@@ -2094,6 +2181,7 @@ impl App {
         // означать уже другое.
         let target = rule.target.clone();
         let current = rule.vpn.clone();
+        let exempt = rule.routing == Routing::Direct;
         let block = block_view(rule, self.per_rule_block);
         let names: Vec<String> =
             self.vpns.iter().take(VPN_MENU_LIMIT).map(|vpn| vpn.name.clone()).collect();
@@ -2110,9 +2198,11 @@ impl App {
                 ),
                 None => "По умолчанию: туннель, который держит другая программа".to_owned(),
             };
+            // У правила «всегда напрямую» VPN не выбран никакой: выбор
+            // подключения вернёт его в VPN.
             AppendMenuW(
                 menu,
-                check(current.is_none()),
+                check(!exempt && current.is_none()),
                 ID_LANE_DEFAULT as usize,
                 wide(&default).as_ptr(),
             );
@@ -2126,7 +2216,7 @@ impl App {
                 );
             }
             for (index, vpn) in self.vpns.iter().enumerate().take(VPN_MENU_LIMIT) {
-                let on = current.as_deref().is_some_and(|chosen| same_name(chosen, &vpn.name));
+                let on = !exempt && current.as_deref().is_some_and(|chosen| same_name(chosen, &vpn.name));
                 let line = format!("Через «{}»", menu_text(&vpn.name));
                 AppendMenuW(menu, check(on), ID_LANE_FIRST as usize + index, wide(&line).as_ptr());
             }
@@ -2142,6 +2232,23 @@ impl App {
                 wide("Блокировать, если не через VPN").as_ptr(),
             );
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&menu_text(&block.note)).as_ptr());
+            // «Всегда напрямую» — только у службы, которая его выполняет.
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let usable = if self.exempt_known { MF_STRING } else { MF_STRING | MF_GRAYED };
+            AppendMenuW(
+                menu,
+                usable | if exempt { MF_CHECKED } else { 0 },
+                ID_LANE_EXEMPT as usize,
+                wide("Всегда напрямую — даже если запустит приложение из списка").as_ptr(),
+            );
+            if !self.exempt_known {
+                AppendMenuW(
+                    menu,
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    wide("Служба старее окна и этого выбора не знает — обнови программу установщиком").as_ptr(),
+                );
+            }
             let mut rect: RECT = std::mem::zeroed();
             GetWindowRect(self.lane_button, &mut rect);
             let chosen = TrackPopupMenu(
@@ -2159,6 +2266,12 @@ impl App {
         if chosen == ID_LANE_BLOCK {
             if block.can_change {
                 self.set_block(&target, !block.on);
+            }
+            return;
+        }
+        if chosen == ID_LANE_EXEMPT {
+            if self.exempt_known && !exempt {
+                self.set_exempt(&target);
             }
             return;
         }
@@ -2190,12 +2303,29 @@ impl App {
         let Some(rule) = self.policy.rules.iter().find(|rule| rule.target == *target) else {
             return;
         };
-        if rule.vpn == vpn {
+        let exempt = rule.routing == Routing::Direct;
+        if rule.vpn == vpn && !exempt {
             return;
         }
         let name = self.shown_name(&rule.target);
         let convert = vpn.is_some() && rule.mechanism() != Mechanism::Divert;
-        if convert {
+        if exempt {
+            let text = format!(
+                "{name} снова пойдёт через VPN — вместе со всеми программами, которые запустит. \
+                 Если {name} сейчас работает, закрой его и запусти заново."
+            );
+            let answer = unsafe {
+                MessageBoxW(
+                    self.hwnd,
+                    wide(&text).as_ptr(),
+                    wide("В VPN").as_ptr(),
+                    MB_OKCANCEL | MB_ICONQUESTION,
+                )
+            };
+            if answer != IDOK {
+                return;
+            }
+        } else if convert {
             let text = format!(
                 "Выбрать подключение можно только тому, что ведётся перехватом: {name} будет \
                  вестись вместе со всеми программами, которые запустит, — как бы его ни \
@@ -2220,7 +2350,7 @@ impl App {
             // Правило убрали, пока висел вопрос.
             return;
         };
-        if convert && rule.mechanism() != Mechanism::Divert {
+        if rule.routing == Routing::Direct || (convert && rule.mechanism() != Mechanism::Divert) {
             *rule = AppRule::tunnel_family(target.clone());
         }
         rule.vpn = vpn.clone();
@@ -2284,6 +2414,51 @@ impl App {
         svc::save_policy(Target::new(self.hwnd), policy);
     }
 
+    /// Сделать правило «всегда напрямую». Спрашивает согласия: соединения,
+    /// уже уведённые в VPN, оборвутся. Правило ищется заново после
+    /// вопроса, как в `set_lane`.
+    fn set_exempt(&mut self, target: &AppTarget) {
+        self.catch_up_policy();
+        let Some(rule) = self.policy.rules.iter().find(|rule| rule.target == *target) else {
+            return;
+        };
+        if rule.routing == Routing::Direct {
+            return;
+        }
+        let name = self.shown_name(target);
+        let launcher = if rule.mechanism() == Mechanism::Inject {
+            "\n\nЯрлык «через VPN» ему больше не нужен — его можно удалить."
+        } else {
+            ""
+        };
+        let text = format!(
+            "{name} и все программы, которые он запустит, будут ходить напрямую, мимо VPN, — \
+             даже если {name} запустит приложение из списка.\n\n\
+             Если {name} сейчас идёт через VPN, эти соединения оборвутся, и он переподключится \
+             напрямую.{launcher}"
+        );
+        let answer = unsafe {
+            MessageBoxW(
+                self.hwnd,
+                wide(&text).as_ptr(),
+                wide("Всегда напрямую").as_ptr(),
+                MB_OKCANCEL | MB_ICONQUESTION,
+            )
+        };
+        if answer != IDOK {
+            return;
+        }
+        self.catch_up_policy();
+        let mut policy = self.policy.clone();
+        let Some(rule) = policy.rules.iter_mut().find(|rule| rule.target == *target) else {
+            // Правило убрали, пока висел вопрос.
+            return;
+        };
+        *rule = AppRule::exempt(target.clone());
+        self.set_hint(&format!("{name}: всегда напрямую…"), false);
+        svc::save_policy(Target::new(self.hwnd), policy);
+    }
+
     /// Есть ли находка, о которой ещё не спрашивали.
     fn offer_waiting(&self) -> bool {
         !unasked(&self.direct, &self.asked_moves).is_empty()
@@ -2309,7 +2484,11 @@ impl App {
                 self.policy
                     .rules
                     .iter()
-                    .any(|rule| rule.target == *target && rule.mechanism() == Mechanism::Divert)
+                    .any(|rule| {
+                        rule.target == *target
+                            && rule.routing == Routing::Tunnel
+                            && rule.mechanism() == Mechanism::Divert
+                    })
             })
             .cloned()
             .collect();
@@ -2554,6 +2733,7 @@ impl App {
             // устаревшей находке был бы ложью.
             self.direct.clear();
             self.per_rule_block = false;
+            self.exempt_known = false;
             // Что мы знали о процессах, устарело в тот же миг: без службы
             // некому сказать, что они закончились. Лучше пусто, чем ложь.
             self.processes.clear();
@@ -2698,6 +2878,7 @@ impl App {
             .collect();
         self.direct = direct;
         self.per_rule_block = status.per_rule_block;
+        self.exempt_known = status.exempt_rules;
         // Служба новее окна — значит, обновление уже поставлено и файл
         // окна подменён: пора стать новым и самому.
         self.divert_error = status.divert_error.clone();
@@ -2981,7 +3162,9 @@ impl Shell {
 /// то есть хуки пути A; правило «приложение и все его потомки» ведёт
 /// служба, как приложение ни запусти (подробно — у `App::runnable`).
 fn launchable(rule: &AppRule) -> bool {
-    matches!(rule.target, AppTarget::Executable(_)) && rule.mechanism() == Mechanism::Inject
+    matches!(rule.target, AppTarget::Executable(_))
+        && rule.routing == Routing::Tunnel
+        && rule.mechanism() == Mechanism::Inject
 }
 
 /// Почему «Сделать ярлык» серая; `None` — доступна. Ярлык — просто файл,
@@ -3026,6 +3209,16 @@ fn divert_state(linked: bool, divert: bool, supervised: bool) -> &'static str {
         (true, false, _) => "ПЕРЕХВАТ НЕ ПОДНЯТ",
         (true, true, true) => "идёт через VPN",
         (true, true, false) => "не ведётся — запустите заново",
+    }
+}
+
+/// Что написать в строке правила «всегда напрямую»: служба его не ведёт, и
+/// это не поломка, а выбор.
+fn exempt_state(linked: bool) -> &'static str {
+    if linked {
+        "не ведётся — так выбрано"
+    } else {
+        "неизвестно"
     }
 }
 
@@ -3316,7 +3509,7 @@ fn where_to(rule: &AppRule, vpns: &[VpnState], known: bool) -> String {
 /// Куда ведётся правило, пока VPN есть.
 fn lane_of(rule: &AppRule, vpns: &[VpnState], known: bool) -> String {
     match (rule.routing, &rule.vpn) {
-        (Routing::Direct, _) => "напрямую".to_owned(),
+        (Routing::Direct, _) => "всегда напрямую".to_owned(),
         (Routing::Tunnel, None) => "в VPN".to_owned(),
         // Пока служба не рассказала о подключениях, судить не о чем.
         (Routing::Tunnel, Some(name))
@@ -3340,6 +3533,13 @@ struct BlockView {
 
 /// `known` — служба знает этот выбор (`Status::per_rule_block`).
 fn block_view(rule: &AppRule, known: bool) -> BlockView {
+    if rule.routing == Routing::Direct {
+        return BlockView {
+            on: false,
+            can_change: false,
+            note: "Всегда напрямую — VPN ему не нужен, блокировать нечего".to_owned(),
+        };
+    }
     let on = rule.blocks_outside();
     if rule.mechanism() != Mechanism::Divert {
         return BlockView {
@@ -3779,7 +3979,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        block_view, connections, divert_state, move_balloon, move_question, restart_plan,
+        block_view, connections, divert_state, exempt_state, launchable, move_balloon, move_question, restart_plan,
         settings_view, short, store_choices, unasked, under, why_no_shortcut, why_not_run,
         Restart, LED_ANYWAY, NO_SERVICE, NO_TUNNEL, PICK_FIRST, RESTARTED_FOR_UNKNOWN,
     };
@@ -4012,7 +4212,12 @@ mod tests {
         rule.vpn = None;
         assert_eq!(super::where_to(&rule, &vpns, true), "в VPN, без VPN — напрямую");
         rule.routing = Routing::Direct;
-        assert_eq!(super::where_to(&rule, &vpns, true), "напрямую");
+        assert_eq!(super::where_to(&rule, &vpns, true), "всегда напрямую");
+        // Подключение, оставшееся в записи, правилу «напрямую» не важно.
+        rule.vpn = Some("Работа".to_owned());
+        assert_eq!(super::where_to(&rule, &vpns, true), "всегда напрямую");
+        let exempt = AppRule::exempt(AppTarget::Executable(std::path::PathBuf::from(r"C:\Firefox\firefox.exe")));
+        assert_eq!(super::where_to(&exempt, &vpns, true), "всегда напрямую");
         // Одно подключение — одной строкой, несколько — списком.
         assert_eq!(super::vpn_lines(&[]), "");
         assert_eq!(
@@ -4134,6 +4339,26 @@ mod tests {
         launched.block_outside = false;
         let strict = block_view(&launched, true);
         assert!(strict.on && !strict.can_change && strict.note.contains("лончер"), "{strict:?}");
+        // «Всегда напрямую»: блокировать нечего, галочка серая и снята.
+        let exempt = AppRule::exempt(AppTarget::Executable(PathBuf::from(r"C:\Firefox\firefox.exe")));
+        let none = block_view(&exempt, true);
+        assert!(!none.on && !none.can_change && none.note.contains("напрямую"), "{none:?}");
+    }
+
+    #[test]
+    fn an_exempt_rule_is_not_launched_and_not_alarming() {
+        use std::path::PathBuf;
+        use vpnsplit_core::{AppRule, Routing};
+        let path = AppTarget::Executable(PathBuf::from(r"C:\Firefox\firefox.exe"));
+        assert!(!launchable(&AppRule::exempt(path.clone())));
+        // Написанное руками, без способа: по умолчанию это был бы лончер.
+        let mut by_hand = AppRule::tunnel(path.clone());
+        by_hand.mechanism = None;
+        by_hand.routing = Routing::Direct;
+        assert!(!launchable(&by_hand));
+        assert!(launchable(&AppRule::tunnel(path)));
+        assert_eq!(exempt_state(true), "не ведётся — так выбрано");
+        assert_eq!(exempt_state(false), "неизвестно");
     }
 
     #[test]

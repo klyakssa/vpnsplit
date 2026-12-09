@@ -100,6 +100,66 @@ struct Member {
     /// а событие о завершении может потеряться; без времени отличить
     /// прежнего хозяина от нового нечем.
     born: Option<u64>,
+    /// Номер родителя, через которого процесс принят; 0 — не через
+    /// родителя (подошёл правилу сам, возвращён из записи). Нужен, чтобы
+    /// правило «всегда напрямую» отпустило и тех потомков, которых снимок
+    /// уже не связывает с ним: родитель-посредник успел умереть, или
+    /// ребёнок принят по событию, пока снимок делался. В `family.json` не
+    /// пишется.
+    parent: u32,
+}
+
+/// Что процесс значит сам по себе, без родителя.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Own<'a> {
+    /// Подходит правилу «в VPN» (`AppTarget::key`).
+    Rule(&'a str),
+    /// Подходит правилу «всегда напрямую»: из-под чужого правила не
+    /// берётся, и его потомки — тоже.
+    Exempt,
+    /// Ничему не подходит: наш, только если наш родитель.
+    Nothing,
+}
+
+/// Кого отпускают правила «всегда напрямую»: процессы с таким правилом
+/// (`roots`) и все их потомки по снимку — номер → время создания.
+///
+/// Спуск идёт с теми же защитами, что [`Family::grow`]: «ребёнок» старше
+/// «родителя» — это уже другой процесс с номером настоящего родителя, и он
+/// не берётся. Ветка останавливается на процессе со своим правилом «в VPN»
+/// (`own_rule`): его ведёт его собственное правило, а не наследство.
+///
+/// Чистая функция: снимок, время создания и правила приходят снаружи.
+pub fn exempt_lines(
+    snapshot: &[(u32, u32)],
+    roots: &std::collections::HashSet<u32>,
+    created: impl Fn(u32) -> Option<u64>,
+    own_rule: impl Fn(u32) -> bool,
+) -> HashMap<u32, Option<u64>> {
+    let mut lines: HashMap<u32, Option<u64>> = roots.iter().map(|pid| (*pid, created(*pid))).collect();
+    for _ in 0..8 {
+        let size = lines.len();
+        for (pid, parent) in snapshot {
+            if pid == parent || lines.contains_key(pid) || roots.contains(pid) {
+                continue;
+            }
+            let Some(&elder) = lines.get(parent) else { continue };
+            if own_rule(*pid) {
+                continue;
+            }
+            let child = created(*pid);
+            if let (Some(child), Some(elder)) = (child, elder) {
+                if child < elder {
+                    continue;
+                }
+            }
+            lines.insert(*pid, child);
+        }
+        if lines.len() == size {
+            break;
+        }
+    }
+    lines
 }
 
 /// Устарела ли запись о члене родословной: процесса с этим номером больше
@@ -254,14 +314,29 @@ impl Family {
     /// процесс судится сам по себе — по правилу или по родителю. Иначе
     /// посторонняя программа, получившая номер, считалась бы нашей.
     pub fn started_at(&mut self, pid: u32, parent: u32, rule: Option<&str>, born: Option<u64>) -> bool {
+        self.started_as(pid, parent, rule.map_or(Own::Nothing, Own::Rule), born)
+    }
+
+    /// То же, но с тем, что процесс значит сам по себе (`Own`).
+    ///
+    /// `Own::Exempt` — правило «всегда напрямую»: процесс не принимается,
+    /// даже если его родитель наш. Запись о нём с тем же или неизвестным
+    /// временем создания снимается: его могли принять по цепочке предков
+    /// раньше, чем дошло событие о его запуске. Запись с другим временем —
+    /// о прежнем хозяине номера — снимается тоже, как и при любом запуске.
+    pub fn started_as(&mut self, pid: u32, parent: u32, own: Own<'_>, born: Option<u64>) -> bool {
         if let (Some(now), Some(kept)) = (born, self.born(pid)) {
             if now != kept {
                 self.members.remove(&pid);
             }
         }
-        let rule = match rule {
-            Some(rule) => rule.to_owned(),
-            None => match self.members.get(&parent) {
+        let rule = match own {
+            Own::Rule(rule) => rule.to_owned(),
+            Own::Exempt => {
+                self.members.remove(&pid);
+                return false;
+            }
+            Own::Nothing => match self.members.get(&parent) {
                 Some(inherited) => inherited.rule.clone(),
                 None => return false,
             },
@@ -269,10 +344,59 @@ impl Family {
         match self.members.entry(pid) {
             std::collections::hash_map::Entry::Occupied(_) => false,
             std::collections::hash_map::Entry::Vacant(place) => {
-                place.insert(Member { rule, born });
+                place.insert(Member { rule, born, parent });
                 true
             }
         }
+    }
+
+    /// Отпускает тех, кого правила «всегда напрямую» запрещают брать
+    /// (`lines` из [`exempt_lines`]: номер → время создания), и их
+    /// потомков по записанному родителю. Возвращает отпущенных с правилом,
+    /// под которым они были.
+    ///
+    /// Запись снимается, только если время создания совпало или неизвестно
+    /// с какой-либо стороны: номер мог уже достаться новому законному
+    /// члену. Потомки по записи — те, кого снимок с правилом уже не
+    /// связывает: посредник умер, или ребёнок принят по событию, пока
+    /// снимок делался. Ребёнок старше отпущенного «родителя» — это другой
+    /// процесс с его номером, и он остаётся.
+    pub fn release(&mut self, lines: &HashMap<u32, Option<u64>>) -> Vec<(u32, String)> {
+        let mut released: HashMap<u32, (Option<u64>, String)> = HashMap::new();
+        for (pid, born) in lines {
+            let same = self.members.get(pid).is_some_and(|member| match (member.born, *born) {
+                (Some(kept), Some(now)) => kept == now,
+                _ => true,
+            });
+            if same {
+                if let Some(member) = self.members.remove(pid) {
+                    released.insert(*pid, (member.born, member.rule));
+                }
+            }
+        }
+        for _ in 0..8 {
+            let children: Vec<u32> = self
+                .members
+                .iter()
+                .filter(|(_, member)| {
+                    released.get(&member.parent).is_some_and(|(elder, _)| {
+                        !matches!((member.born, *elder), (Some(child), Some(elder)) if child < elder)
+                    })
+                })
+                .map(|(pid, _)| *pid)
+                .collect();
+            if children.is_empty() {
+                break;
+            }
+            for pid in children {
+                if let Some(member) = self.members.remove(&pid) {
+                    released.insert(pid, (member.born, member.rule));
+                }
+            }
+        }
+        let mut released: Vec<(u32, String)> = released.into_iter().map(|(pid, (_, rule))| (pid, rule)).collect();
+        released.sort();
+        released
     }
 
     /// Процесс завершился.
@@ -400,11 +524,23 @@ impl Family {
     ///
     /// Проходов несколько — внуки появляются только после детей.
     pub fn grow(&mut self, snapshot: &[(u32, u32)], created: impl Fn(u32) -> Option<u64>) -> usize {
+        self.grow_except(snapshot, created, |_| false)
+    }
+
+    /// То же, но процессы, для которых `skip` отвечает «да» (отпущенные
+    /// правилами «всегда напрямую»), не принимаются — а значит, и через
+    /// них никто не принимается.
+    pub fn grow_except(
+        &mut self,
+        snapshot: &[(u32, u32)],
+        created: impl Fn(u32) -> Option<u64>,
+        skip: impl Fn(u32) -> bool,
+    ) -> usize {
         let before = self.members.len();
         for _ in 0..8 {
             let size = self.members.len();
             for (pid, parent) in snapshot {
-                if pid == parent || self.members.contains_key(pid) || !self.members.contains_key(parent) {
+                if pid == parent || self.members.contains_key(pid) || !self.members.contains_key(parent) || skip(*pid) {
                     continue;
                 }
                 let child = created(*pid);
@@ -679,6 +815,116 @@ mod tests {
         assert_eq!(family.keep_rules(|rule| rule == "другое"), 2);
         assert!(!family.contains(100) && !family.contains(200));
         assert!(family.contains(700) && family.contains(800));
+    }
+
+    /// Случай с Firefox: помощник приложения из списка запустил браузер,
+    /// у которого своё правило «всегда напрямую».
+    #[test]
+    fn a_child_with_an_exempt_rule_is_not_adopted_and_neither_are_its_children() {
+        let mut family = Family::default();
+        family.started(100, 1, Some("pkg:claude"));
+        family.started(200, 100, None);
+        // Браузер: родитель наш, но правило у браузера своё.
+        assert!(!family.started_as(300, 200, Own::Exempt, Some(30)));
+        // Его вкладки: родитель не наш — значит, и они не наши.
+        assert!(!family.started(400, 300, None));
+        assert!(!family.contains(300) && !family.contains(400));
+        // Остальные дети приложения ведутся как прежде.
+        assert!(family.started(500, 200, None));
+        assert_eq!(family.rule_of(500), Some("pkg:claude"));
+    }
+
+    #[test]
+    fn an_exempt_start_drops_the_record_made_by_ancestry() {
+        // Браузер успели принять по цепочке предков до события о запуске.
+        let mut family = Family::default();
+        family.started(100, 1, Some("pkg:claude"));
+        family.started_at(300, 0, Some("pkg:claude"), Some(30));
+        assert!(!family.started_as(300, 100, Own::Exempt, Some(30)));
+        assert!(!family.contains(300));
+        // Время неизвестно — запись тоже снимается: правило «напрямую»
+        // сказано про этот запуск.
+        family.started_at(301, 0, Some("pkg:claude"), None);
+        family.started_as(301, 100, Own::Exempt, None);
+        assert!(!family.contains(301));
+    }
+
+    #[test]
+    fn exempt_lines_take_children_and_grandchildren_but_not_those_with_their_own_rule() {
+        // 300 — браузер с правилом «напрямую», 400 и 500 — его вкладки,
+        // 600 — внук, 700 — программа со своим правилом «в VPN», 800 — её
+        // ребёнок, 900 — «ребёнок» старше браузера (номер переиспользован).
+        let snapshot = [(300, 200), (400, 300), (500, 300), (600, 400), (700, 300), (800, 700), (900, 300)];
+        let born = |pid: u32| Some(match pid {
+            900 => 1,
+            pid => u64::from(pid),
+        });
+        let roots = std::collections::HashSet::from([300]);
+        let lines = exempt_lines(&snapshot, &roots, born, |pid| pid == 700);
+        let mut found: Vec<u32> = lines.keys().copied().collect();
+        found.sort();
+        assert_eq!(found, vec![300, 400, 500, 600]);
+        assert_eq!(lines.get(&400), Some(&Some(400)));
+    }
+
+    #[test]
+    fn release_frees_the_exempt_branch_and_keeps_a_reused_number() {
+        let mut family = Family::default();
+        family.started_at(100, 1, Some("pkg:claude"), Some(10));
+        family.started_at(200, 100, None, Some(20));
+        // Браузер и его вкладки — приняты по наследству, как было до правила.
+        family.started_at(300, 200, None, Some(30));
+        family.started_at(400, 300, None, Some(40));
+        // Ребёнок, принятый по событию, которого в снимке ещё нет.
+        family.started_at(450, 400, None, Some(45));
+        // Номер 500 записан с другим временем: это уже не тот процесс,
+        // что в снимке, а новый законный член.
+        family.started_at(500, 200, None, Some(99));
+
+        let lines = HashMap::from([(300, Some(30)), (400, Some(40)), (500, Some(50))]);
+        let released = family.release(&lines);
+        let pids: Vec<u32> = released.iter().map(|(pid, _)| *pid).collect();
+        assert_eq!(pids, vec![300, 400, 450]);
+        assert!(released.iter().all(|(_, rule)| rule == "pkg:claude"));
+        assert!(family.contains(100) && family.contains(200) && family.contains(500));
+        assert!(!family.contains(450));
+    }
+
+    #[test]
+    fn release_does_not_follow_a_child_older_than_its_released_parent() {
+        // Записанный «родитель» 300 отпущен, но ребёнок 350 старше его: его
+        // родителем был прежний хозяин номера 300, и он остаётся.
+        let mut family = Family::default();
+        family.started_at(100, 1, Some("a"), Some(10));
+        family.started_at(300, 100, None, Some(30));
+        family.started_at(350, 300, None, Some(20));
+        family.release(&HashMap::from([(300, Some(30))]));
+        assert!(!family.contains(300));
+        assert!(family.contains(350));
+    }
+
+    #[test]
+    fn growth_does_not_pass_through_an_exempt_process() {
+        let mut family = Family::default();
+        family.started(100, 1, Some("a"));
+        let snapshot = [(200, 100), (300, 200), (400, 300), (210, 100)];
+        family.grow_except(&snapshot, |_| None, |pid| pid == 300 || pid == 400);
+        assert!(family.contains(200) && family.contains(210));
+        assert!(!family.contains(300) && !family.contains(400));
+    }
+
+    #[test]
+    fn an_old_record_of_the_exempt_browser_does_not_come_back() {
+        // family.json прежней версии помнит браузер под чужим правилом.
+        let mut family = Family::default();
+        let records = [record(100, 10, "pkg:claude"), record(300, 30, "pkg:claude"), record(400, 40, "pkg:claude")];
+        let born = |pid: u32| Some(u64::from(pid) / 10);
+        family.restore(&records, born, |_| true);
+        assert_eq!(family.len(), 3);
+        let lines = exempt_lines(&[(300, 200), (400, 300)], &std::collections::HashSet::from([300]), born, |_| false);
+        family.release(&lines);
+        assert!(family.contains(100));
+        assert!(!family.contains(300) && !family.contains(400));
     }
 
     #[test]
