@@ -2649,7 +2649,7 @@ mod tests {
         for name in ["policy.json", "vpn-3.ovpn", "vpn-3.pass", "no-update", "learned.json", "learned-seen.json", "service.logic"] {
             assert!(worth_carrying(name), "{name}");
         }
-        for name in ["service.log", "SERVICE.LOG.1", "openvpn-2.log", "setup.log", "vpn-1.tmp", "policy.json.broken"] {
+        for name in ["service.log", "SERVICE.LOG.1", "openvpn-2.log", "openvpn-2.prev.log", "setup.log", "vpn-1.tmp", "policy.json.broken"] {
             assert!(!worth_carrying(name), "{name}");
         }
     }

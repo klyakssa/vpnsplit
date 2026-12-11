@@ -28,9 +28,17 @@
 //!   закрывается вместе с нашим процессом: упавшая служба не оставит
 //!   после себя туннель, о котором вернувшаяся ничего не знает.
 //!
-//! Опросов нет: поток подключения спит, пока его не разбудят — смена сети,
-//! правка списка, новый конфиг или конец процесса OpenVPN. Часы идут только
-//! в двух случаях: перед повтором после неудачи и пока туннель чужой.
+//! - **Живой ли туннель, проверяется делом** (`Vpns::watch_tunnels`): раз в
+//!   полминуты через него уходит крошечный запрос имени. 11.12.2026 туннель
+//!   три часа держал адрес и пинги сервера, а данных не пропускал: OpenVPN
+//!   обрыва не видел, служба — тоже. Теперь три проверки подряд без ответа
+//!   — и подключение перезапускается само.
+//!
+//! Поток подключения спит, пока его не разбудят — смена сети, правка
+//! списка, новый конфиг, конец процесса OpenVPN или сторож туннеля. Часы у
+//! него идут только перед повтором после неудачи и пока туннель чужой. Сам
+//! сторож — один поток на все подключения, и опрашивает он только поднятые
+//! туннели.
 
 use crate::lanes;
 use crate::store::Store;
@@ -122,6 +130,37 @@ const RETRY_MOST: Duration = Duration::from_secs(10);
 
 /// Сколько молчания сервера OpenVPN считает обрывом (`--ping-restart`).
 const SILENCE: Duration = Duration::from_secs(30);
+
+/// Как часто проверять поднятый туннель запросом через него.
+///
+/// `ping-restart` здесь не помощник. 11.12.2026 туннель с 14:55 до 18:16
+/// не пропускал ни имён, ни соединений, а пинги сервера до OpenVPN доходили
+/// — и он три часа считал подключение живым. Перезапуск лечил (в 14:50 и в
+/// 18:16), но делать его было некому.
+const PROBE_EVERY: Duration = Duration::from_secs(30);
+
+/// После неудачной проверки следующая — так скоро: мёртвый туннель надо
+/// узнать за десятки секунд, а не за полторы минуты.
+const PROBE_RETRY: Duration = Duration::from_secs(5);
+
+/// Сколько ждать ответа на проверку. Сервер имён через туннель отвечает за
+/// десятки миллисекунд; три секунды — с запасом на нагруженный VPN.
+const PROBE_WAIT: Duration = Duration::from_secs(3);
+
+/// Столько проверок без ответа подряд — туннель мёртв. Одна потерянная
+/// дейтаграмма или занятый сервер имён перезапуска не стоят.
+const PROBE_FAILS: u32 = 3;
+
+/// Пауза после перезапуска сторожем, прежде чем он перезапустит снова, —
+/// по ступеням, последняя повторяется. Если сервер сломан всерьёз,
+/// перезапуски по кругу только мешали бы. Первый же ответ сбрасывает
+/// ступени.
+const WATCH_GAPS: [Duration; 3] =
+    [Duration::from_secs(2 * 60), Duration::from_secs(5 * 60), Duration::from_secs(15 * 60)];
+
+/// Сколько записей «OpenVPN переподключается сам» держать до того, как
+/// сторож скажет о них в журнал. Больше — повторы одного и того же.
+const RESTART_NOTES: usize = 4;
 
 /// Вернувшаяся сеть перезапускает OpenVPN, только если тот проработал хотя
 /// бы столько: только что запущенный и так пробует по новой сети.
@@ -406,6 +445,9 @@ struct Files {
     /// это и после перезапуска.
     off: String,
     log: String,
+    /// Журнал прошлого запуска OpenVPN. Новый запуск начинает журнал
+    /// заново, и раньше причина сбоя стиралась первым же перезапуском.
+    prev_log: String,
 }
 
 impl Files {
@@ -417,12 +459,13 @@ impl Files {
             once: format!("vpn-{id}.once"),
             off: format!("vpn-{id}.off"),
             log: format!("openvpn-{id}.log"),
+            prev_log: format!("openvpn-{id}.prev.log"),
         }
     }
 
     /// Все файлы подключения — чтобы убрать их разом.
-    fn all(&self) -> [&String; 6] {
-        [&self.config, &self.pass, &self.auth, &self.once, &self.off, &self.log]
+    fn all(&self) -> [&String; 7] {
+        [&self.config, &self.pass, &self.auth, &self.once, &self.off, &self.log, &self.prev_log]
     }
 }
 
@@ -439,6 +482,77 @@ pub struct Vpn {
     /// Журнал работающего OpenVPN глазами службы (`pushed`). Замок
     /// последний: под ним в журнал службы не пишется и других не берётся.
     log: Mutex<LogWatch>,
+    /// Что сторож туннеля знает о нём (`Watch`). Замок последний и
+    /// короткий: под ним ни сети, ни журнала.
+    watch: Mutex<Watch>,
+}
+
+/// Сторож одного туннеля: как прошли проверки и когда можно перезапускать.
+#[derive(Default, Debug)]
+struct Watch {
+    /// Проверок без ответа подряд.
+    fails: u32,
+    /// Когда проверять. `None` — туннель только что поднялся (или не
+    /// поднят): первая проверка через `PROBE_RETRY`.
+    next: Option<Instant>,
+    /// Ступень паузы `WATCH_GAPS` для следующего перезапуска.
+    step: usize,
+    /// Раньше этого сторож не перезапускает снова.
+    hold: Option<Instant>,
+    /// Перезапускали, а ответа после этого ещё не было: первый ответ
+    /// стоит строки в журнале — видно, что перезапуск помог.
+    healing: bool,
+    /// Пора перезапустить — сказано потоку присмотра.
+    due: bool,
+}
+
+/// Что сторож решил по итогу проверки.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verdict {
+    /// Ответ есть.
+    Alive,
+    /// Ответ есть после перезапуска сторожем — помог.
+    Healed,
+    /// Ответа нет, но решать ещё рано или перезапускать пока нельзя.
+    Silent,
+    /// Перезапустить; следующий перезапуск — не раньше чем через столько.
+    Restart { fails: u32, hold: Duration },
+}
+
+impl Watch {
+    /// Учесть итог проверки, сделанной в `now`.
+    fn after(&mut self, answered: bool, now: Instant) -> Verdict {
+        if answered {
+            self.fails = 0;
+            self.step = 0;
+            self.hold = None;
+            self.next = Some(now + PROBE_EVERY);
+            return if std::mem::take(&mut self.healing) { Verdict::Healed } else { Verdict::Alive };
+        }
+        self.fails += 1;
+        self.next = Some(now + PROBE_RETRY);
+        let allowed = self.hold.is_none_or(|hold| now >= hold);
+        if self.fails < PROBE_FAILS || !allowed {
+            return Verdict::Silent;
+        }
+        let fails = std::mem::take(&mut self.fails);
+        let hold = WATCH_GAPS[self.step.min(WATCH_GAPS.len() - 1)];
+        self.step += 1;
+        self.hold = Some(now + hold);
+        self.healing = true;
+        self.due = true;
+        // Новый туннель поднимется не сразу: проверять его — как только что
+        // поднятый.
+        self.next = None;
+        Verdict::Restart { fails, hold }
+    }
+
+    /// Туннель не поднят: проверять нечего. Ступени и пауза помнятся —
+    /// туннель, падающий и встающий по кругу, не должен сбрасывать паузу.
+    fn idle(&mut self) {
+        self.fails = 0;
+        self.next = None;
+    }
 }
 
 /// Журнал работающего OpenVPN, разобранный до `offset`.
@@ -456,6 +570,12 @@ struct LogWatch {
     /// строки).
     offset: u64,
     scan: lanes::PushScan,
+    /// Прошлая строка по делу: причину своего перезапуска OpenVPN пишет
+    /// строкой выше («Inactivity timeout», «TLS Error»).
+    prev: String,
+    /// OpenVPN переподключался сам (`restart_note`), а сторож ещё не
+    /// сказал об этом в журнал службы. Не больше `RESTART_NOTES`.
+    restarts: Vec<String>,
 }
 
 /// Хэндл Windows, который закроется сам.
@@ -582,7 +702,74 @@ impl Vpn {
             woken: Condvar::new(),
             thread: Mutex::new(None),
             log: Mutex::new(LogWatch::default()),
+            watch: Mutex::new(Watch::default()),
         })
+    }
+
+    fn watch(&self) -> MutexGuard<'_, Watch> {
+        self.watch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Сторож велел перезапустить — забрать его просьбу.
+    fn restart_due(&self) -> bool {
+        std::mem::take(&mut self.watch().due)
+    }
+
+    /// Один взгляд сторожа на это подключение (`Vpns::watch_tunnels`).
+    /// Проверка ждёт ответа до `PROBE_WAIT` — поэтому в своём потоке, а не
+    /// в потоке присмотра.
+    fn watch_tick(&self, adapters: &[iface::Adapter]) {
+        let running = {
+            let inner = self.lock();
+            matches!(inner.phase, Phase::Running) && !inner.off && !inner.leaving
+        };
+        let adapter = self.adapter().filter(|_| running);
+        // Свежий журнал дочитывается и тут: о том, что OpenVPN
+        // переподключался сам, надо сказать, даже если больше никто его не
+        // спрашивал.
+        let pushed = adapter.as_ref().map(|_| self.pushed());
+        let notes = std::mem::take(&mut self.log.lock().unwrap_or_else(|e| e.into_inner()).restarts);
+        for note in notes {
+            self.say(&note);
+        }
+        let source = adapter
+            .and_then(|name| adapters.iter().find(|a| a.name == name && a.usable()))
+            .and_then(|adapter| adapter.ipv4);
+        let (Some(source), Some(pushed)) = (source, pushed) else {
+            self.watch().idle();
+            return;
+        };
+        let now = Instant::now();
+        {
+            let mut watch = self.watch();
+            match watch.next {
+                None => {
+                    watch.next = Some(now + PROBE_RETRY);
+                    return;
+                }
+                Some(next) if now < next => return,
+                Some(_) => {}
+            }
+        }
+        let servers = probe_servers(&pushed.dns);
+        let targets: Vec<std::net::SocketAddrV4> =
+            servers.iter().map(|server| std::net::SocketAddrV4::new(*server, 53)).collect();
+        let answered = probe_tunnel(source, &targets, PROBE_WAIT);
+        let verdict = self.watch().after(answered, Instant::now());
+        let asked = servers.iter().map(Ipv4Addr::to_string).collect::<Vec<_>>().join(" и ");
+        match verdict {
+            Verdict::Alive | Verdict::Silent => {}
+            Verdict::Healed => self.say("туннель снова отвечает — перезапуск помог"),
+            Verdict::Restart { fails, hold } => {
+                self.say(&format!(
+                    "туннель не ответил на {fails} проверки подряд (запрос имени к {asked} с адреса \
+                     {source}): данные по нему не идут, хотя адрес есть — переподключаю. Если не \
+                     поможет, следующий такой перезапуск — не раньше чем через {} мин",
+                    hold.as_secs() / 60
+                ));
+                self.poke();
+            }
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -812,8 +999,20 @@ impl Vpn {
         let mut cut = None;
         let pushed = {
             let mut watch = self.log.lock().unwrap_or_else(|e| e.into_inner());
-            let LogWatch { file, offset, scan } = &mut *watch;
-            let size = read_new(&path, offset, |line| scan.line(line));
+            let LogWatch { file, offset, scan, prev, restarts } = &mut *watch;
+            let size = read_new(&path, offset, |line| {
+                scan.line(line);
+                let said = unstamped(line);
+                if let Some(note) = restart_note(prev, said) {
+                    if restarts.len() < RESTART_NOTES {
+                        restarts.push(note);
+                    }
+                }
+                if !said.is_empty() {
+                    prev.clear();
+                    prev.push_str(said);
+                }
+            });
             if let (Some(size), Some(file)) = (size, file.as_ref()) {
                 if size > LOG_LIMIT {
                     cut = Some(file.set_len(0).map(|()| size));
@@ -1057,6 +1256,19 @@ impl Vpn {
                     }
                 }
             }
+            // Сторож туннеля: адрес есть, а данные не идут. Перезапуск —
+            // как при вернувшейся сети, с тем же адаптером. Причину и паузу
+            // сторож уже сказал в журнал.
+            if self.restart_due() {
+                if let Some(running) = child.take() {
+                    self.stop(running, "туннель не отвечает — переподключаюсь");
+                    self.log.lock().unwrap_or_else(|e| e.into_inner()).file = None;
+                    kicked = Some(Instant::now());
+                    failures = 0;
+                    retry = None;
+                    continue;
+                }
+            }
             if child.is_some() {
                 // Работает. Разбудит либо его конец, либо перемена — а пока
                 // лежит файл с одноразовым кодом, ещё и его срок.
@@ -1196,12 +1408,26 @@ impl Vpn {
         let mut list = arguments(&dir.join(&self.files.config), askpass.as_deref(), auth.as_deref());
         list.extend(live_arguments(&event_name, &adapter));
         let log = dir.join(&self.files.log);
+        // Прошлый журнал — в сторону, а не под нож: 11.12.2026 перезапуск
+        // стёр журнал сеанса, в котором туннель три часа не пропускал данные,
+        // и почему — узнать стало не из чего.
+        match std::fs::rename(&log, dir.join(&self.files.prev_log)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => self.say_limited(
+                "подключение: журнал",
+                &format!("прошлый журнал OpenVPN не отложен в {} ({e}) — начат заново поверх", self.files.prev_log),
+            ),
+            _ => {}
+        }
         let Spawned { mut child, job, log: keeper } = spawn(&exe, list, &log).map_err(Failure::Failed)?;
         let pid = child.id();
         // Журнал начат заново — и разбор его тоже: указания прежнего
-        // подключения к новому не относятся.
-        *self.log.lock().unwrap_or_else(|e| e.into_inner()) =
-            LogWatch { file: Some(keeper), ..LogWatch::default() };
+        // подключения к новому не относятся. Не сказанное сторожем о прежнем
+        // сеансе остаётся — он скажет на следующем взгляде.
+        {
+            let mut watch = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            let restarts = std::mem::take(&mut watch.restarts);
+            *watch = LogWatch { file: Some(keeper), restarts, ..LogWatch::default() };
+        }
 
         let (tx, done) = channel();
         let vpn = self.clone();
@@ -1268,6 +1494,12 @@ pub struct Vpns {
     /// нет: первая же перемена иначе записала бы короткий список поверх
     /// длинного. Перед такой записью прежний файл откладывается.
     index_trusted: std::sync::atomic::AtomicBool,
+    /// Сторож туннелей (`watch_tunnels`): поток и чем будить его на
+    /// остановке. Флаг `leaving` ставится под `watcher_sleep`, так что
+    /// побудка не теряется.
+    watcher: Mutex<Option<std::thread::JoinHandle<()>>>,
+    watcher_sleep: Mutex<()>,
+    watcher_woken: Condvar,
 }
 
 impl Vpns {
@@ -1306,6 +1538,9 @@ impl Vpns {
             retiring: Mutex::new(Vec::new()),
             index_serial: Mutex::new(()),
             index_trusted: std::sync::atomic::AtomicBool::new(trusted),
+            watcher: Mutex::new(None),
+            watcher_sleep: Mutex::new(()),
+            watcher_woken: Condvar::new(),
         });
         // Что не загрузилось — из списка уходит: иначе имя висело бы
         // занятым, а подключения за ним не было бы. Список, который не
@@ -1372,7 +1607,7 @@ impl Vpns {
     /// подключение, либо успевает целиком до нас (и подключение запускается
     /// здесь), либо видит `started` и запускает его сам. Двойной запуск
     /// одного подключения `Vpn::start` всё равно сводит к одному потоку.
-    pub fn start(&self, policy: &Policy) {
+    pub fn start(self: &Arc<Self>, policy: &Policy) {
         let _membership = self.membership.lock().unwrap_or_else(|e| e.into_inner());
         if self.leaving.load(std::sync::atomic::Ordering::Acquire) {
             return;
@@ -1382,6 +1617,47 @@ impl Vpns {
         let list = self.list().clone();
         for (at, vpn) in list.iter().enumerate() {
             vpn.start(wanted(policy, &vpn.name, at == 0));
+        }
+        let mut watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        if watcher.is_none() {
+            // Слабая ссылка: поток не держит подключения живыми сам.
+            let vpns = Arc::downgrade(self);
+            match std::thread::Builder::new().name("vpn-watch".into()).spawn(move || Vpns::watch_tunnels(&vpns)) {
+                Ok(started) => *watcher = Some(started),
+                Err(e) => self.store.log(&format!(
+                    "свои подключения: сторож туннелей не завёлся ({e}) — мёртвый туннель сам не перезапустится"
+                )),
+            }
+        }
+    }
+
+    /// Сторож туннелей: каждые `PROBE_RETRY` смотрит на поднятые туннели, и
+    /// кому пора — проверяет запросом через туннель (`Vpn::watch_tick`).
+    /// Один поток на все подключения: проверка ждёт ответа до `PROBE_WAIT`,
+    /// и ждать её в потоке присмотра нельзя.
+    fn watch_tunnels(vpns: &std::sync::Weak<Vpns>) {
+        let leaving = |vpns: &Vpns| vpns.leaving.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            {
+                let Some(vpns) = vpns.upgrade() else { return };
+                let sleep = vpns.watcher_sleep.lock().unwrap_or_else(|e| e.into_inner());
+                if leaving(&vpns) {
+                    return;
+                }
+                drop(vpns.watcher_woken.wait_timeout(sleep, PROBE_RETRY).unwrap_or_else(|e| e.into_inner()));
+            }
+            let Some(vpns) = vpns.upgrade() else { return };
+            let list = vpns.list().clone();
+            if list.is_empty() {
+                continue;
+            }
+            let adapters = iface::list().unwrap_or_default();
+            for vpn in &list {
+                if leaving(&vpns) {
+                    return;
+                }
+                vpn.watch_tick(&adapters);
+            }
         }
     }
 
@@ -1657,9 +1933,13 @@ impl Vpns {
     pub fn shutdown(&self) {
         let list = {
             let _membership = self.membership.lock().unwrap_or_else(|e| e.into_inner());
-            self.leaving.store(true, std::sync::atomic::Ordering::Release);
+            {
+                let _sleep = self.watcher_sleep.lock().unwrap_or_else(|e| e.into_inner());
+                self.leaving.store(true, std::sync::atomic::Ordering::Release);
+            }
             self.list().clone()
         };
+        self.watcher_woken.notify_all();
         // Сначала сказать всем, потом ждать каждого: иначе остановка
         // трёх подключений шла бы втрое дольше.
         for vpn in &list {
@@ -1667,6 +1947,12 @@ impl Vpns {
         }
         for vpn in &list {
             vpn.shutdown();
+        }
+        // Сторож выходит на ближайшем взгляде: начатая проверка — не дольше
+        // `PROBE_WAIT`.
+        let watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(watcher) = watcher {
+            let _ = watcher.join();
         }
     }
 
@@ -2098,6 +2384,82 @@ fn last_words(log: &str) -> Option<String> {
     Some(said.chars().take(200).collect())
 }
 
+/// Кого спрашивать, проверяя туннель: сервер имён, назначенный
+/// подключением, и общий публичный. Двое — чтобы туннель не сочли мёртвым
+/// из-за одного занятого сервера; жив, если ответил хоть один.
+fn probe_servers(pushed: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    let mut servers: Vec<Ipv4Addr> = pushed.first().copied().into_iter().collect();
+    for fallback in vpnsplit_core::hook::DEFAULT_DNS.map(Ipv4Addr::from) {
+        if servers.len() < 2 && !servers.contains(&fallback) {
+            servers.push(fallback);
+        }
+    }
+    servers
+}
+
+/// Проверка туннеля: запрос имени с адреса `source` ко всем `servers`.
+/// Правда — хоть один ответил за `wait`.
+///
+/// Сокет привязан к адресу туннеля, и Windows отправит запрос только туда,
+/// куда с этого интерфейса есть маршрут, — в туннель (`--route … 5000`).
+/// Путь B его не трогает: он переписывает только пакеты с домашнего адреса,
+/// а ответ на чужой ему порт отдаёт как есть.
+fn probe_tunnel(source: Ipv4Addr, servers: &[std::net::SocketAddrV4], wait: Duration) -> bool {
+    let Ok(socket) = std::net::UdpSocket::bind((source, 0)) else { return false };
+    // Номер запроса — из часов: ответ на прошлую проверку, пришедший с
+    // опозданием, за ответ на эту не сойдёт.
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| (since.subsec_nanos() >> 8) as u16 ^ std::process::id() as u16);
+    let query = vpnsplit_net::dns::probe_query(id);
+    let sent = servers.iter().filter(|server| socket.send_to(&query, **server).is_ok()).count();
+    if sent == 0 {
+        return false;
+    }
+    let deadline = Instant::now() + wait;
+    let mut buffer = [0u8; 1500];
+    loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) else {
+            return false;
+        };
+        if socket.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match socket.recv_from(&mut buffer) {
+            Ok((length, from)) => {
+                let known = servers.iter().any(|server| std::net::SocketAddr::V4(*server) == from);
+                if known && vpnsplit_net::dns::is_answer_to(&buffer[..length], id) {
+                    return true;
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                return false
+            }
+            // Windows отдаёт сюда и «порт недоступен» на прошлую отправку
+            // одному из серверов — второй ещё может ответить.
+            Err(_) => {}
+        }
+    }
+}
+
+/// Строка для журнала службы, если OpenVPN объявил, что переподключается
+/// сам («SIGUSR1[soft,ping-restart] received, process restarting»). Сам он
+/// пишет причину строкой выше — её служба приводит тоже. Адрес туннеля при
+/// таком перезапуске пропадает на секунды (в 14:50:51 11.12.2026 — на две),
+/// и по адаптеру его не поймать.
+fn restart_note(prev: &str, line: &str) -> Option<String> {
+    if !line.to_lowercase().contains("process restarting") {
+        return None;
+    }
+    let mut note = "OpenVPN переподключается сам: ".to_owned();
+    if !prev.is_empty() {
+        note.push_str(&prev.chars().take(200).collect::<String>());
+        note.push_str(" — ");
+    }
+    note.push_str(&line.chars().take(200).collect::<String>());
+    Some(note)
+}
+
 /// Строка журнала OpenVPN без отметки времени («2026-11-22 19:20:01 »).
 fn unstamped(line: &str) -> &str {
     let line = line.trim();
@@ -2236,6 +2598,187 @@ mod tests {
     fn pauses_grow_and_then_hold() {
         let seconds: Vec<u64> = (0..8).map(|n| pause(n).as_secs()).collect();
         assert_eq!(seconds, [2, 2, 5, 15, 30, 60, 60, 60]);
+    }
+
+    #[test]
+    fn three_silent_probes_in_a_row_restart_the_tunnel_and_one_answer_forgives() {
+        let start = Instant::now();
+        let mut watch = Watch::default();
+        assert_eq!(watch.after(true, start), Verdict::Alive);
+        assert_eq!(watch.next, Some(start + PROBE_EVERY));
+        // Одна-две тишины — ещё не повод; проверяют чаще.
+        assert_eq!(watch.after(false, start), Verdict::Silent);
+        assert_eq!(watch.next, Some(start + PROBE_RETRY));
+        assert_eq!(watch.after(false, start), Verdict::Silent);
+        // Ответ посреди тишины всё прощает.
+        assert_eq!(watch.after(true, start), Verdict::Alive);
+        for _ in 1..PROBE_FAILS {
+            assert_eq!(watch.after(false, start), Verdict::Silent);
+        }
+        assert_eq!(watch.after(false, start), Verdict::Restart { fails: PROBE_FAILS, hold: WATCH_GAPS[0] });
+        assert!(watch.due && watch.next.is_none() && watch.fails == 0);
+        // Первый ответ после перезапуска — видно, что помог.
+        assert_eq!(watch.after(true, start), Verdict::Healed);
+        assert_eq!(watch.after(true, start), Verdict::Alive);
+        assert!(watch.hold.is_none() && watch.step == 0);
+    }
+
+    #[test]
+    fn a_tunnel_that_stays_dead_is_restarted_ever_more_rarely() {
+        let start = Instant::now();
+        let mut watch = Watch::default();
+        let mut now = start;
+        let mut holds = Vec::new();
+        for _ in 0..5 {
+            loop {
+                if let Verdict::Restart { hold, .. } = watch.after(false, now) {
+                    holds.push(hold);
+                    watch.due = false;
+                    break;
+                }
+                // Пока пауза не вышла, тишина остаётся тишиной.
+                now += PROBE_RETRY;
+            }
+        }
+        assert_eq!(holds, [WATCH_GAPS[0], WATCH_GAPS[1], WATCH_GAPS[2], WATCH_GAPS[2], WATCH_GAPS[2]]);
+        // Между перезапусками прошла как раз пауза — не меньше.
+        assert!(now - start >= WATCH_GAPS[0] + WATCH_GAPS[1] + WATCH_GAPS[2] * 2);
+    }
+
+    #[test]
+    fn a_tunnel_going_down_does_not_reset_the_pause() {
+        let start = Instant::now();
+        let mut watch = Watch::default();
+        for _ in 0..PROBE_FAILS {
+            watch.after(false, start);
+        }
+        assert!(watch.due);
+        let hold = watch.hold;
+        watch.idle();
+        assert_eq!((watch.fails, watch.next, watch.hold, watch.step), (0, None, hold, 1));
+    }
+
+    /// Сервер имён на 127.0.0.1: отвечает на запрос так, как велит `answer`
+    /// (`None` — молчит). Порт — какой дала система.
+    fn resolver(answer: fn(&mut [u8])) -> std::net::SocketAddrV4 {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(address) = socket.local_addr().unwrap() else { unreachable!() };
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 512];
+            if let Ok((length, from)) = socket.recv_from(&mut buffer) {
+                let reply = &mut buffer[..length];
+                answer(reply);
+                let _ = socket.send_to(reply, from);
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn the_probe_is_answered_by_a_live_server() {
+        let live = resolver(|reply| reply[2] |= 0x80);
+        assert!(probe_tunnel(Ipv4Addr::LOCALHOST, &[live], Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn one_live_server_of_two_is_enough() {
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(silent_address) = silent.local_addr().unwrap() else { unreachable!() };
+        let live = resolver(|reply| reply[2] |= 0x80);
+        assert!(probe_tunnel(Ipv4Addr::LOCALHOST, &[silent_address, live], Duration::from_secs(2)));
+        drop(silent);
+    }
+
+    #[test]
+    fn silence_and_strangers_are_not_an_answer() {
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(silent_address) = silent.local_addr().unwrap() else { unreachable!() };
+        let began = Instant::now();
+        assert!(!probe_tunnel(Ipv4Addr::LOCALHOST, &[silent_address], Duration::from_millis(300)));
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(250) && took < Duration::from_secs(2), "{took:?}");
+        // Ответ, но на чужой номер, — не ответ.
+        let wrong = resolver(|reply| {
+            reply[2] |= 0x80;
+            reply[1] ^= 1;
+        });
+        assert!(!probe_tunnel(Ipv4Addr::LOCALHOST, &[wrong], Duration::from_millis(300)));
+        // Свой же запрос, отражённый назад, — тоже нет.
+        let echo = resolver(|_| {});
+        assert!(!probe_tunnel(Ipv4Addr::LOCALHOST, &[echo], Duration::from_millis(300)));
+        drop(silent);
+    }
+
+    #[test]
+    fn a_probe_from_an_address_the_machine_lacks_fails_quietly() {
+        let any = std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53);
+        assert!(!probe_tunnel(Ipv4Addr::new(203, 0, 113, 7), &[any], Duration::from_millis(100)));
+        assert!(!probe_tunnel(Ipv4Addr::LOCALHOST, &[], Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn the_probe_asks_the_vpn_server_of_names_and_a_public_one() {
+        let pushed = Ipv4Addr::new(10, 77, 0, 1);
+        let [one, eight] = vpnsplit_core::hook::DEFAULT_DNS.map(Ipv4Addr::from);
+        assert_eq!(probe_servers(&[pushed, Ipv4Addr::new(10, 77, 0, 2)]), [pushed, one]);
+        assert_eq!(probe_servers(&[]), [one, eight]);
+        // Сервер подключения и есть публичный — второй берётся другой.
+        assert_eq!(probe_servers(&[one]), [one, eight]);
+    }
+
+    #[test]
+    fn openvpn_restarting_by_itself_is_noted_with_its_reason() {
+        let note = restart_note(
+            "[server] Inactivity timeout (--ping-restart), restarting",
+            "SIGUSR1[soft,ping-restart] received, process restarting",
+        )
+        .unwrap();
+        assert!(note.starts_with("OpenVPN переподключается сам: [server] Inactivity timeout"), "{note}");
+        assert!(note.ends_with("SIGUSR1[soft,ping-restart] received, process restarting"), "{note}");
+        assert_eq!(
+            restart_note("", "SIGUSR1[soft,tls-error] received, process restarting").as_deref(),
+            Some("OpenVPN переподключается сам: SIGUSR1[soft,tls-error] received, process restarting")
+        );
+        // Выход по нашей просьбе — не перезапуск.
+        assert_eq!(restart_note("x", "SIGTERM[hard,] received, process exiting"), None);
+        assert_eq!(restart_note("x", "Initialization Sequence Completed"), None);
+    }
+
+    #[test]
+    fn the_log_scan_collects_restarts_and_keeps_the_line_above() {
+        let dir = std::env::temp_dir().join(format!("vpnsplit-restarts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::scratch(dir.clone());
+        let hub = Arc::new(Hub {
+            store: store.clone(),
+            claimed: Mutex::new(HashMap::new()),
+            listener: Mutex::new(None),
+            probing: Mutex::new(()),
+        });
+        let config = ovpn::sanitize(
+            "client\ndev tun\nremote 203.0.113.7 3333\n<ca>\nA\n</ca>\n<cert>\nB\n</cert>\n<key>\nC\n</key>\n",
+        )
+        .unwrap();
+        let vpn = Vpn::new(&store, &hub, 4, "Тест", &config);
+        let mut log = String::new();
+        for _ in 0..(RESTART_NOTES + 2) {
+            log.push_str("2026-12-11 14:50:51 [server] Inactivity timeout (--ping-restart), restarting\n");
+            log.push_str("2026-12-11 14:50:51 SIGUSR1[soft,ping-restart] received, process restarting\n");
+        }
+        std::fs::write(dir.join("openvpn-4.log"), &log).unwrap();
+        vpn.pushed();
+        let notes = std::mem::take(&mut vpn.log.lock().unwrap().restarts);
+        assert_eq!(notes.len(), RESTART_NOTES, "повторы не копятся без предела");
+        assert!(notes[0].contains("Inactivity timeout"), "{}", notes[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_previous_openvpn_log_belongs_to_the_connection() {
+        let files = Files::of(9);
+        assert_eq!(files.prev_log, "openvpn-9.prev.log");
+        assert!(files.all().contains(&&files.prev_log), "убирается вместе с подключением");
     }
 
     #[test]
@@ -2571,6 +3114,7 @@ mod tests {
         assert_eq!(next_id(&vpns.list(), &[5], &dir), 6);
         assert_eq!(id_of_file("vpn-12.ovpn"), Some(12));
         assert_eq!(id_of_file("openvpn-3.log"), Some(3));
+        assert_eq!(id_of_file("openvpn-3.prev.log"), Some(3));
         assert_eq!(id_of_file("vpn-7.pass.tmp-1"), Some(7));
         assert_eq!(id_of_file("vpns.json"), None);
         assert_eq!(id_of_file("vpn-.ovpn"), None);

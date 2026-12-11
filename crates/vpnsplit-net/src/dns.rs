@@ -1,5 +1,6 @@
 //! Чтение имени из пакета DNS — ровно столько, сколько нужно, чтобы
-//! сопоставить запрос на проводе с тем, кто его заказал.
+//! сопоставить запрос на проводе с тем, кто его заказал. И ещё проба
+//! туннеля: самый маленький запрос и узнавание ответа на него.
 //!
 //! Полного разбора здесь нет намеренно: ни ответов, ни типов записей, ни
 //! сжатия имён. Нужен один вопрос из одного запроса, а всё остальное —
@@ -73,6 +74,25 @@ pub fn is_local(name: &str) -> bool {
     // Обратные запросы: по адресу спрашивают имя, и для локальных сетей
     // ответ есть только у роутера.
     name.ends_with(".in-addr.arpa") || name.ends_with(".ip6.arpa")
+}
+
+/// Запрос для проверки туннеля: «кто держит корень» (`. NS`). Самый
+/// короткий вопрос, на который любой рекурсивный сервер отвечает из кеша,
+/// и ответ ничего не значит, кроме того, что сервер его прислал.
+pub fn probe_query(id: u16) -> Vec<u8> {
+    let mut bytes = vec![0u8; HEADER];
+    bytes[..2].copy_from_slice(&id.to_be_bytes());
+    bytes[2] = 0x01; // стандартный запрос, рекурсия желательна
+    bytes[5] = 1; // один вопрос
+    bytes.push(0); // имя — корень
+    bytes.extend_from_slice(&[0, 2, 0, 1]); // тип NS, класс IN
+    bytes
+}
+
+/// Ответ ли это на запрос с этим номером. Код ответа не важен: отказ
+/// сервера тоже значит, что он ответил через туннель.
+pub fn is_answer_to(packet: &[u8], id: u16) -> bool {
+    packet.len() >= HEADER && packet[..2] == id.to_be_bytes() && packet[2] & 0x80 != 0
 }
 
 #[cfg(test)]
@@ -171,6 +191,28 @@ mod tests {
         ] {
             assert!(!is_local(name), "{name} должно уйти в туннель");
         }
+    }
+
+    #[test]
+    fn the_probe_is_a_question_about_the_root() {
+        let probe = probe_query(0xBEEF);
+        assert_eq!(probe.len(), HEADER + 5);
+        assert_eq!(&probe[..2], &[0xBE, 0xEF]);
+        // Вопрос корня у разбора имён не имя: метки нет ни одной.
+        assert_eq!(question_name(&probe), None);
+        // Запрос — не ответ самому себе.
+        assert!(!is_answer_to(&probe, 0xBEEF));
+    }
+
+    #[test]
+    fn an_answer_is_recognised_by_its_number() {
+        let mut answer = probe_query(7);
+        answer[2] |= 0x80;
+        answer[3] = 0x05; // отказ сервера — тоже ответ
+        assert!(is_answer_to(&answer, 7));
+        assert!(!is_answer_to(&answer, 8));
+        assert!(!is_answer_to(&answer[..HEADER - 1], 7));
+        assert!(!is_answer_to(&[], 7));
     }
 
     #[test]
