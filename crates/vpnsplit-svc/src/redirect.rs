@@ -673,6 +673,9 @@ pub struct Stats {
     pub dns_own: usize,
     /// Имён, оставленных дома, потому что их спросил кто-то посторонний.
     pub dns_home: usize,
+    /// Имён приложений из списка, не отпущенных домашнему серверу: VPN не
+    /// было, а правилу без него наружу нельзя.
+    pub dns_held: usize,
     /// Имён, у которых заказчика не нашлось вовсе. Оставлены дома; если
     /// число растёт, события о заказчиках теряются.
     pub dns_nobody: usize,
@@ -1110,6 +1113,73 @@ pub struct Engine {
 /// секунды; поднявшийся позже — уже не часть обновления, и о его прямых
 /// соединениях окно спросит, как всегда.
 const TAKEOVER_FOR: Duration = Duration::from_secs(300);
+
+/// Сколько первых принятых процессов с одним именем образа пишется в журнал
+/// каждый своей строкой, и какая по счёту пишется дальше.
+///
+/// 13.12.2026 за семь с половиной часов работы агентов в журнал легло 43 767
+/// строк «в туннель принят процесс» (git, bash, grep, conhost) из 43 792.
+/// Журнал — два файла по 5 МБ, и события ночи, ради которых его открыли, из
+/// него уже вытеснило.
+const ADOPTED_ALOUD: u64 = 3;
+const ADOPTED_EVERY: u64 = 100;
+/// Сколько имён образов помнит счёт; сверх этого он начинается заново.
+const ADOPTED_NAMES: usize = 512;
+
+/// Сколько процессов с каким именем образа принято. Счёт общий на службу, а
+/// не на движок: движок пересоздаётся при сбое перехвата, и первые строки
+/// пошли бы заново.
+static ADOPTED: Mutex<std::collections::BTreeMap<String, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Писать ли о принятом процессе, если он `count`-й с таким именем.
+fn adoption_worth_a_line(count: u64) -> bool {
+    count <= ADOPTED_ALOUD || count.is_multiple_of(ADOPTED_EVERY)
+}
+
+/// Сколько первых уборок таблицы потоков пишется подробно и как часто —
+/// итог дальше.
+const SWEPT_ALOUD: u32 = 3;
+const SWEPT_EVERY: Duration = Duration::from_secs(3600);
+
+static SWEPT: Mutex<Swept> = Mutex::new(Swept { aloud: 0, passes: 0, flows: 0, since: None });
+
+/// Счёт потоков, убранных уборкой, между строками журнала.
+struct Swept {
+    aloud: u32,
+    passes: usize,
+    flows: usize,
+    since: Option<Instant>,
+}
+
+impl Swept {
+    /// Уборка сняла `dropped` потоков. Строка для журнала — если пора.
+    fn note(&mut self, dropped: usize, now: Instant) -> Option<String> {
+        if self.aloud < SWEPT_ALOUD {
+            self.aloud += 1;
+            let more = if self.aloud == SWEPT_ALOUD { "; дальше — итогом раз в час" } else { "" };
+            return Some(format!(
+                "путь B: из фильтра убрано потоков {dropped} — их больше нет в системе, а события \
+                 о закрытии не было{more}"
+            ));
+        }
+        self.passes += 1;
+        self.flows += dropped;
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) < SWEPT_EVERY {
+            return None;
+        }
+        let line = format!(
+            "путь B: за час из фильтра убрано потоков {} за {} уборок — их больше нет в системе, \
+             а события о закрытии не было",
+            self.flows, self.passes
+        );
+        self.passes = 0;
+        self.flows = 0;
+        self.since = Some(now);
+        Some(line)
+    }
+}
 
 /// Сколько начал соединений не с домашнего адреса проверять за жизнь
 /// движка.
@@ -3057,10 +3127,31 @@ impl Engine {
             .as_ref()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
             .unwrap_or_else(|| "образ неизвестен".to_owned());
-        self.store.log(&format!(
-            "путь B: в туннель принят процесс {pid} ({name}), родитель {parent}{}",
-            if gone { "; сам он уже завершился, опознан по событию" } else { "" }
-        ));
+        // Не каждый: сборка или агент запускают git, bash и grep тысячами
+        // в час, и строка на каждого за день вытесняла из журнала всё
+        // остальное (см. `ADOPTED_ALOUD`).
+        let count = {
+            let mut adopted = ADOPTED.lock().unwrap_or_else(|e| e.into_inner());
+            if adopted.len() >= ADOPTED_NAMES && !adopted.contains_key(&name) {
+                adopted.clear();
+            }
+            let count = adopted.entry(name.clone()).or_insert(0);
+            *count += 1;
+            *count
+        };
+        if adoption_worth_a_line(count) {
+            self.store.log(&format!(
+                "путь B: в туннель принят процесс {pid} ({name}), родитель {parent}{}{}",
+                if gone { "; сам он уже завершился, опознан по событию" } else { "" },
+                match count {
+                    ADOPTED_ALOUD => format!(
+                        "; дальше о процессах {name} — каждая {ADOPTED_EVERY}-я строка"
+                    ),
+                    count if count > ADOPTED_ALOUD => format!("; всего таких {count}"),
+                    _ => String::new(),
+                }
+            ));
+        }
         Some((rule, image))
     }
 
@@ -3488,10 +3579,17 @@ impl Engine {
             .table
             .sweep(Instant::now(), FLOW_GRACE, alive);
         if dropped > 0 {
-            self.store.log(&format!(
-                "путь B: из фильтра убрано потоков {dropped} — их больше нет в системе, а события \
-                 о закрытии не было"
-            ));
+            // Событие о закрытии теряется часто, и уборка находит такие
+            // потоки на каждом проходе: строка на проход — два раза в
+            // минуту весь день. Первые проходы пишутся как есть, дальше —
+            // итог раз в час.
+            let line = {
+                let mut swept = SWEPT.lock().unwrap_or_else(|e| e.into_inner());
+                swept.note(dropped, Instant::now())
+            };
+            if let Some(line) = line {
+                self.store.log(&line);
+            }
             self.rebuild();
         }
     }
@@ -4908,14 +5006,18 @@ impl Engine {
         let name = ipv4::udp_payload(packet).and_then(vpnsplit_net::dns::question_name);
         let mut rewritten = false;
 
-        // Нет туннеля — имена не трогаем вовсе, и это сознательно.
-        // Запретить их все значило бы оборвать остальной трафик
-        // машины, который к нашему списку отношения не имеет; а нашим
-        // приложениям имена всё равно не помогут — их соединения
-        // отклоняются на статической ручке.
+        // Нет туннеля — чужие имена не трогаем: запретить их все значило
+        // бы оборвать остальной трафик машины, который к нашему списку
+        // отношения не имеет. А имя приложения из списка домой не уходит
+        // (см. `held_without_tunnel`).
         let (home, tunnel) = match place {
             Place::Rewrite { home, tunnel } => (home, tunnel),
             _ => {
+                if let (Place::Blocked { home }, true) = (place, outbound) {
+                    if self.held_without_tunnel(packet, home.source, name.as_deref()) {
+                        return;
+                    }
+                }
                 if handle.send(packet, &address).is_err() {
                     let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                     stats.failed += 1;
@@ -4992,10 +5094,14 @@ impl Engine {
                                 stats.dns_local += 1;
                             } else if verdict.is_some_and(NameOwner::ours) {
                                 // Имя наше, а вести его некуда:
-                                // подключение правила не поднято. Оно
-                                // уходит домашнему серверу, как уходят
-                                // все имена, пока туннеля нет; сами
-                                // соединения при этом отклоняются.
+                                // подключение правила не поднято. Домой
+                                // оно уходит, только если правилу без VPN
+                                // можно напрямую; иначе запрос не уходит
+                                // никуда, как и сами соединения.
+                                let pid = owner.and_then(|(_, pid)| pid);
+                                if self.hold_name(name, pid) {
+                                    return;
+                                }
                                 let mut stats =
                                     self.stats.lock().unwrap_or_else(|e| e.into_inner());
                                 stats.dns_home += 1;
@@ -5060,6 +5166,60 @@ impl Engine {
             let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             stats.failed += 1;
         }
+    }
+
+    /// Туннеля нет вовсе. Запрос имени от приложения из списка домашнему
+    /// серверу не отпускается: `true` — пакет выброшен.
+    ///
+    /// Раньше без туннеля имена не трогались совсем: соединения наших
+    /// приложений всё равно отклоняются. Но отклоняются только соединения
+    /// наружу, а своя сеть им открыта. 12.12.2026 туннель перезапускался, и
+    /// три запроса к API получили чужой сертификат вместо отказа: имя ушло
+    /// домашнему серверу, а ответил на соединение не тот, кого звали.
+    /// Домашний роутер, потеряв интернет, отвечает на любое имя своим
+    /// адресом — это один способ так попасть; второй — провайдер, которому
+    /// имя из списка показывать и не собирались. Теперь без туннеля имя
+    /// приложения из списка просто не находится, как не открывается и его
+    /// соединение.
+    fn held_without_tunnel(&self, packet: &mut [u8], home: Ipv4Addr, name: Option<&str>) -> bool {
+        let Some(name) = name else { return false };
+        let Some((source_port, destination_port)) =
+            ipv4::Header::new(packet).and_then(|header| {
+                (header.source() == home).then(|| header.ports()).flatten()
+            })
+        else {
+            return false;
+        };
+        // Локальные имена — роутеру, как всегда; без слежения за
+        // заказчиками своих от чужих не отличить, и держать пришлось бы всех.
+        if destination_port != 53
+            || vpnsplit_net::dns::is_local(name)
+            || !self.names_live.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let (verdict, pid) = self.name_owner(name, source_port);
+        verdict.ours() && self.hold_name(name, pid)
+    }
+
+    /// Имя приложения из списка, которое вести некуда. `true` — запрос надо
+    /// выбросить: правилу заказчика без VPN наружу нельзя. Заказчик, чьё
+    /// правило неизвестно (он уже завершился), считается таким же.
+    fn hold_name(&self, name: &str, pid: Option<u32>) -> bool {
+        if pid.is_some_and(|pid| self.goes_direct(pid)) {
+            return false;
+        }
+        let held = {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.dns_held += 1;
+            stats.dns_held
+        };
+        if held <= 8 || held % 1000 == 0 {
+            self.store.log(&format!(
+                "путь B: VPN нет — имя {name} спрашивает приложение из списка, домашнему серверу                  запрос не отпущен (всего таких {held})"
+            ));
+        }
+        true
     }
 
     /// События сокетов: кто какой порт UDP занял.
@@ -5645,7 +5805,7 @@ fn names_line(stats: &Stats) -> String {
         "имена: в туннель {} (из них своим сокетом приложения {}), домой чужих {}, без \
          заказчика {}, ожиданий заказчика {} (в среднем {average} мкс, худшее {} мкс; \
          заказчик объявлялся после запроса {} раз, в среднем через {lag} мкс, худшее {} мкс), \
-         опоздавших заказчиков {}",
+         опоздавших заказчиков {}, не отпущено домой без VPN {}",
         stats.dns_sent,
         stats.dns_own,
         stats.dns_home,
@@ -5654,12 +5814,40 @@ fn names_line(stats: &Stats) -> String {
         stats.dns_wait_worst,
         stats.dns_lags,
         stats.dns_lag_worst,
-        stats.dns_late
+        stats.dns_late,
+        stats.dns_held
     )
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn adopted_processes_are_logged_at_first_and_then_rarely() {
+        let lines = (1..=1000u64).filter(|count| super::adoption_worth_a_line(*count)).count();
+        // Первые три и каждая сотая.
+        assert_eq!(lines, 3 + 10);
+        assert!(super::adoption_worth_a_line(1));
+        assert!(!super::adoption_worth_a_line(4));
+        assert!(super::adoption_worth_a_line(300));
+    }
+
+    #[test]
+    fn swept_flows_are_summed_up_once_an_hour() {
+        let mut swept = super::Swept { aloud: 0, passes: 0, flows: 0, since: None };
+        let start = std::time::Instant::now();
+        for _ in 0..super::SWEPT_ALOUD {
+            assert!(swept.note(5, start).is_some());
+        }
+        // Дальше час тишины, хотя уборка идёт.
+        let half = start + super::SWEPT_EVERY / 2;
+        assert!(swept.note(20, start).is_none());
+        assert!(swept.note(22, half).is_none());
+        let line = swept.note(24, start + super::SWEPT_EVERY).expect("час прошёл");
+        assert!(line.contains("убрано потоков 66 за 3 уборок"), "{line}");
+        // Счёт начат заново.
+        assert!(swept.note(1, start + super::SWEPT_EVERY).is_none());
+    }
+
     use super::*;
 
     /// Фильтры — это текст, и опечатка в нём обнаружилась бы только при
