@@ -887,6 +887,66 @@ struct UdpPort {
     /// Можно ли пакетам порта без VPN напрямую (`port_goes_direct`).
     /// `None` — не решали. Стирается вместе с `ours` и при смене выбора.
     direct: Option<bool>,
+    /// Сколько пакетов ушло с порта в туннель и сколько вернулось.
+    tally: UdpTally,
+}
+
+/// Сколько порт молчит, прежде чем о нём пишется итог.
+const UDP_QUIET: Duration = Duration::from_secs(10);
+
+/// Счёт пакетов одного нашего порта UDP — для строки в журнале.
+///
+/// 13.12.2026 голосовой режим Claude с первой попытки не заводился, а со
+/// второй работал. Служба ничего не отклоняла, но и сказать, приходили ли
+/// ответы на первые пакеты, не могла: считалось только общее число на всю
+/// службу. По счёту на порт видно, где кончился обмен: пакеты ушли и
+/// остались без ответа — или ответ был, и дело не в сети.
+#[derive(Clone, Copy, Default)]
+struct UdpTally {
+    out: u64,
+    back: u64,
+    /// Куда ушёл первый пакет и когда.
+    first: Option<(Ipv4Addr, u16, Instant)>,
+    /// Через сколько после первого пакета пришёл первый ответ.
+    answered_after: Option<Duration>,
+    last_out: Option<Instant>,
+    /// Что уже попало в журнал: об одном и том же дважды не пишется.
+    told: (u64, u64),
+}
+
+impl UdpTally {
+    fn sent(&mut self, remote: Ipv4Addr, remote_port: u16, now: Instant) {
+        self.out += 1;
+        self.first.get_or_insert((remote, remote_port, now));
+        self.last_out = Some(now);
+    }
+
+    fn received(&mut self, now: Instant) {
+        self.back += 1;
+        if self.answered_after.is_none() {
+            self.answered_after = self.first.map(|(_, _, at)| now.duration_since(at));
+        }
+    }
+
+    /// Итог для журнала — если порт замолчал, а с прошлого итога что-то
+    /// изменилось.
+    fn report(&mut self, local_port: u16, pid: u32, now: Instant) -> Option<String> {
+        let (remote, remote_port, _) = self.first?;
+        let quiet = self.last_out.is_some_and(|at| now.duration_since(at) >= UDP_QUIET);
+        if !quiet || self.told == (self.out, self.back) {
+            return None;
+        }
+        self.told = (self.out, self.back);
+        let answer = match self.answered_after {
+            Some(after) => format!("обратно {}, первый ответ через {} мс", self.back, after.as_millis()),
+            None => "обратно 0 — ответа не было".to_owned(),
+        };
+        Some(format!(
+            "путь B: UDP с порта {local_port}, процесс {pid}: в туннель {} (первый пакет на \
+             {remote}:{remote_port}), {answer}",
+            self.out
+        ))
+    }
 }
 
 /// Запрос имени, уведённый в туннель: кому он был адресован, кому ушёл на
@@ -3468,6 +3528,7 @@ impl Engine {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, record| now.duration_since(record.at) < STOPPED_MEMORY);
         self.sweep_flows();
+        self.report_udp(now);
 
         // Члены и отметки — до снимка, не после: принятый или отмеченный
         // между снимком и чтением (запущен после снимка) выглядел бы
@@ -5305,7 +5366,14 @@ impl Engine {
             _ => {
                 ports.insert(
                     socket.local_port,
-                    UdpPort { pid: socket.process_id, ours: None, checked: now, used: now, direct: None },
+                    UdpPort {
+                        pid: socket.process_id,
+                        ours: None,
+                        checked: now,
+                        used: now,
+                        direct: None,
+                        tally: UdpTally::default(),
+                    },
                 );
             }
         }
@@ -5348,6 +5416,21 @@ impl Engine {
                 return known;
             }
             std::thread::yield_now();
+        }
+    }
+
+    /// Итоги замолчавших портов UDP — в журнал (см. `UdpTally`). Строки
+    /// собираются под замком, пишутся без него.
+    fn report_udp(&self, now: Instant) {
+        let lines: Vec<String> = self
+            .udp_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .filter_map(|(local_port, port)| port.tally.report(*local_port, port.pid, now))
+            .collect();
+        for line in lines {
+            self.store.log(&line);
         }
     }
 
@@ -5439,7 +5522,10 @@ impl Engine {
         let fresh = {
             let mut ports = self.udp_ports.lock().unwrap_or_else(|e| e.into_inner());
             let fresh = !matches!(ports.get(&local_port), Some(port) if port.ours == Some(ours) && port.pid == pid);
-            ports.insert(local_port, UdpPort { pid, ours: Some(ours), checked: now, used: now, direct: None });
+            ports.insert(
+                local_port,
+                UdpPort { pid, ours: Some(ours), checked: now, used: now, direct: None, tally: UdpTally::default() },
+            );
             fresh
         };
         if ours && fresh {
@@ -5499,8 +5585,17 @@ impl Engine {
                     match self.udp_ours(local_port, header.destination(), remote_port) {
                         Some(true) => match place.tunnel().and(self.udp_tunnel(local_port)) {
                             Some(tunnel) => {
+                                let remote = header.destination();
                                 header.set_source(tunnel);
                                 rewritten = true;
+                                if let Some(port) = self
+                                    .udp_ports
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_mut(&local_port)
+                                {
+                                    port.tally.sent(remote, remote_port, Instant::now());
+                                }
                             }
                             // Туннеля нет, но правило велит без VPN
                             // напрямую: пакет уходит как есть. Порт при
@@ -5617,9 +5712,13 @@ impl Engine {
                         .udp_ports
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get(&local_port)
+                        .get_mut(&local_port)
                         .is_some_and(|port| {
-                            port.ours == Some(true) && port.used.elapsed() < UDP_IDLE
+                            let ours = port.ours == Some(true) && port.used.elapsed() < UDP_IDLE;
+                            if ours {
+                                port.tally.received(Instant::now());
+                            }
+                            ours
                         });
                     if ours {
                         header.set_destination(home.source);
@@ -5821,6 +5920,29 @@ fn names_line(stats: &Stats) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_udp_port_is_summed_up_once_it_falls_silent() {
+        let start = std::time::Instant::now();
+        let remote = Ipv4Addr::new(160, 79, 104, 10);
+        let mut tally = super::UdpTally::default();
+        // Ничего не ушло — писать не о чем.
+        assert!(tally.report(5000, 7, start + super::UDP_QUIET).is_none());
+        tally.sent(remote, 443, start);
+        tally.sent(remote, 443, start + Duration::from_secs(1));
+        // Порт ещё говорит.
+        assert!(tally.report(5000, 7, start + Duration::from_secs(2)).is_none());
+        let silent = start + Duration::from_secs(1) + super::UDP_QUIET;
+        let line = tally.report(5000, 7, silent).expect("порт замолчал");
+        assert!(line.contains("в туннель 2 (первый пакет на 160.79.104.10:443)"), "{line}");
+        assert!(line.contains("ответа не было"), "{line}");
+        // То же самое второй раз не пишется.
+        assert!(tally.report(5000, 7, silent + Duration::from_secs(30)).is_none());
+        // Ответ пришёл позже — итог пишется заново, уже с ним.
+        tally.received(start + Duration::from_millis(1500));
+        let line = tally.report(5000, 7, silent + Duration::from_secs(60)).expect("счёт изменился");
+        assert!(line.contains("обратно 1, первый ответ через 1500 мс"), "{line}");
+    }
+
     #[test]
     fn adopted_processes_are_logged_at_first_and_then_rarely() {
         let lines = (1..=1000u64).filter(|count| super::adoption_worth_a_line(*count)).count();
