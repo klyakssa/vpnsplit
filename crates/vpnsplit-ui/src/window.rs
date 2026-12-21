@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use vpnsplit_core::{
-    ovpn, AppRule, AppTarget, Event, Mechanism, Policy, Routing, Status, TunnelState, UpdateState,
-    VpnAction, VpnState,
+    ovpn, AppRule, AppTarget, Event, IpNet, Mechanism, Policy, Routing, Status, TunnelState,
+    UpdateState, VpnAction, VpnState,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -156,6 +156,8 @@ const ID_LANE_FIRST: u32 = 4201;
 const ID_LANE_BLOCK: u32 = 4300;
 /// Строка «Всегда напрямую» в том же меню.
 const ID_LANE_EXEMPT: u32 = 4301;
+/// Строка «Адреса напрямую…» в том же меню.
+const ID_LANE_HOME: u32 = 4302;
 /// Строки меню кнопки «Добавить…».
 const ID_ADD_TUNNEL: u32 = 4901;
 const ID_ADD_EXEMPT: u32 = 4902;
@@ -359,6 +361,9 @@ pub struct App {
     /// Старая сохранит его, но вслед за родителем всё равно уведёт в VPN —
     /// тогда такого выбора в окне нет.
     exempt_known: bool,
+    /// Служба исполняет «адреса напрямую» у правил (`Status::keep_home`).
+    /// Старая список при сохранении выбросит — тогда строка в меню серая.
+    keep_home_known: bool,
 }
 
 /// Окно и всё, что ему нужно, когда `App` занят.
@@ -677,6 +682,7 @@ impl App {
             ballooned: HashMap::new(),
             per_rule_block: false,
             exempt_known: false,
+            keep_home_known: false,
         }
     }
 
@@ -2183,6 +2189,7 @@ impl App {
         let current = rule.vpn.clone();
         let exempt = rule.routing == Routing::Direct;
         let block = block_view(rule, self.per_rule_block);
+        let home = home_view(rule, self.keep_home_known);
         let names: Vec<String> =
             self.vpns.iter().take(VPN_MENU_LIMIT).map(|vpn| vpn.name.clone()).collect();
         let check = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -2232,6 +2239,17 @@ impl App {
                 wide("Блокировать, если не через VPN").as_ptr(),
             );
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&menu_text(&block.note)).as_ptr());
+            // Адреса, которые у этого приложения идут мимо VPN. Строка есть
+            // всегда; когда выбора нет — серая, с пояснением почему.
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let usable = if home.can_change { MF_STRING } else { MF_STRING | MF_GRAYED };
+            AppendMenuW(
+                menu,
+                usable | if home.on { MF_CHECKED } else { 0 },
+                ID_LANE_HOME as usize,
+                wide("Адреса напрямую, мимо VPN…").as_ptr(),
+            );
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&menu_text(&home.note)).as_ptr());
             // «Всегда напрямую» — только у службы, которая его выполняет.
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             let usable = if self.exempt_known { MF_STRING } else { MF_STRING | MF_GRAYED };
@@ -2272,6 +2290,12 @@ impl App {
         if chosen == ID_LANE_EXEMPT {
             if self.exempt_known && !exempt {
                 self.set_exempt(&target);
+            }
+            return;
+        }
+        if chosen == ID_LANE_HOME {
+            if home.can_change {
+                self.set_home(&target);
             }
             return;
         }
@@ -2408,6 +2432,67 @@ impl App {
                 format!("{name}: без VPN блокируется…")
             } else {
                 format!("{name}: без VPN — напрямую…")
+            },
+            false,
+        );
+        svc::save_policy(Target::new(self.hwnd), policy);
+    }
+
+    /// «Адреса напрямую» у правила: спросить список строкой и сохранить.
+    ///
+    /// Непонятный адрес — не отказ, а повод спросить ещё раз с тем же
+    /// текстом в поле: человек правит одну опечатку, а не набирает всё
+    /// заново. Правило ищется заново после вопроса, как в `set_lane`.
+    fn set_home(&mut self, target: &AppTarget) {
+        self.catch_up_policy();
+        let Some(rule) = self.policy.rules.iter().find(|rule| rule.target == *target) else {
+            return;
+        };
+        if !home_view(rule, self.keep_home_known).can_change {
+            return;
+        }
+        let name = self.shown_name(target);
+        let before = rule.keep_home.clone();
+        let prompt = format!(
+            "Адреса и сети IPv4 через запятую, например 203.0.113.7, 198.51.100.0/24. С ними \
+             {name} соединяется напрямую, мимо VPN; с остальными — через VPN. Пустая строка — \
+             в VPN идёт всё."
+        );
+        let mut typed = IpNet::list_text(&before);
+        let nets = loop {
+            let Some(answer) = ask::text(self.hwnd, "Адреса напрямую, мимо VPN", &prompt, &typed) else {
+                return;
+            };
+            match IpNet::parse_list(&answer) {
+                Ok(nets) => break nets,
+                Err(why) => {
+                    win::error_box(self.hwnd, &why);
+                    typed = answer;
+                }
+            }
+        };
+        if nets == before {
+            return;
+        }
+        self.catch_up_policy();
+        let mut policy = self.policy.clone();
+        let Some(rule) = policy.rules.iter_mut().find(|rule| rule.target == *target) else {
+            // Правило убрали, пока висел вопрос.
+            return;
+        };
+        if !home_view(rule, self.keep_home_known).can_change {
+            return;
+        }
+        rule.keep_home = nets.clone();
+        self.set_hint(
+            &if nets.is_empty() {
+                format!("{name}: адресов напрямую больше нет — в VPN идёт всё…")
+            } else {
+                format!(
+                    "{name}: напрямую — {}. Действует на новые соединения; чтобы сразу — \
+                     перезапусти {name}…",
+                    IpNet::list_text(&nets)
+                )
             },
             false,
         );
@@ -2734,6 +2819,7 @@ impl App {
             self.direct.clear();
             self.per_rule_block = false;
             self.exempt_known = false;
+            self.keep_home_known = false;
             // Что мы знали о процессах, устарело в тот же миг: без службы
             // некому сказать, что они закончились. Лучше пусто, чем ложь.
             self.processes.clear();
@@ -2879,6 +2965,7 @@ impl App {
         self.direct = direct;
         self.per_rule_block = status.per_rule_block;
         self.exempt_known = status.exempt_rules;
+        self.keep_home_known = status.keep_home;
         // Служба новее окна — значит, обновление уже поставлено и файл
         // окна подменён: пора стать новым и самому.
         self.divert_error = status.divert_error.clone();
@@ -3499,11 +3586,58 @@ fn same_name(left: &str, right: &str) -> bool {
 /// Что в колонке «Куда» у правила.
 fn where_to(rule: &AppRule, vpns: &[VpnState], known: bool) -> String {
     let lane = lane_of(rule, vpns, known);
-    if rule.routing == Routing::Tunnel && !rule.blocks_outside() {
+    let mut text = if rule.routing == Routing::Tunnel && !rule.blocks_outside() {
         format!("{lane}, без VPN — напрямую")
     } else {
         lane
+    };
+    // Только когда список исполняется: у пути A и у «всегда напрямую» он
+    // ничего не значит, и колонка не должна обещать исключений.
+    if rule.keeps_home() {
+        text.push_str(&format!("; мимо VPN: {}", addresses(rule.keep_home.len())));
     }
+    text
+}
+
+/// «1 адрес», «3 адреса», «5 адресов».
+fn addresses(count: usize) -> String {
+    let word = match (count % 10, count % 100) {
+        (_, 11..=14) => "адресов",
+        (1, _) => "адрес",
+        (2..=4, _) => "адреса",
+        _ => "адресов",
+    };
+    format!("{count} {word}")
+}
+
+/// Строка «Адреса напрямую…» в меню «Куда…».
+#[derive(Debug, PartialEq, Eq)]
+struct HomeView {
+    /// Есть ли у правила действующий список.
+    on: bool,
+    can_change: bool,
+    /// Серая строка под ней: что в списке сейчас или почему выбора нет.
+    note: String,
+}
+
+/// `known` — служба исполняет такие списки (`Status::keep_home`).
+fn home_view(rule: &AppRule, known: bool) -> HomeView {
+    let refuse = |note: &str| HomeView { on: false, can_change: false, note: note.to_owned() };
+    if rule.routing == Routing::Direct {
+        return refuse("Всегда напрямую — исключать нечего");
+    }
+    if rule.mechanism() != Mechanism::Divert {
+        return refuse("Запуск через лончер привязан к VPN целиком — адресов он не различает");
+    }
+    if !known {
+        return refuse("Служба старее окна и этого выбора не знает — обнови программу установщиком");
+    }
+    let note = if rule.keep_home.is_empty() {
+        "Сейчас в VPN идёт всё; здесь можно назвать адреса, которые пойдут напрямую".to_owned()
+    } else {
+        clipped(&format!("Напрямую, пока VPN поднят: {}", IpNet::list_text(&rule.keep_home)), MENU_LINE_LIMIT)
+    };
+    HomeView { on: !rule.keep_home.is_empty(), can_change: true, note }
 }
 
 /// Куда ведётся правило, пока VPN есть.
@@ -4183,6 +4317,44 @@ mod tests {
         .unwrap();
         let text = super::vpn_question(&coded, "Работа", false, false);
         assert!(text.contains("одноразовый код") && text.contains("само не поднимается"), "{text}");
+    }
+
+    #[test]
+    fn addresses_kept_home_are_offered_only_where_they_work() {
+        use vpnsplit_core::{AppRule, IpNet};
+        let mut family = AppRule::tunnel_family(AppTarget::Package("chat".to_owned()));
+        let empty = super::home_view(&family, true);
+        assert!(empty.can_change && !empty.on, "{empty:?}");
+        assert_eq!(super::where_to(&family, &[], true), "в VPN");
+        family.keep_home = IpNet::parse_list("203.0.113.0/24, 198.51.100.7").unwrap();
+        let set = super::home_view(&family, true);
+        assert!(set.can_change && set.on, "{set:?}");
+        assert!(set.note.contains("203.0.113.0/24, 198.51.100.7"), "{set:?}");
+        assert_eq!(super::where_to(&family, &[], true), "в VPN; мимо VPN: 2 адреса");
+        family.block_outside = false;
+        assert_eq!(super::where_to(&family, &[], true), "в VPN, без VPN — напрямую; мимо VPN: 2 адреса");
+        // Служба старее: список она выбросит — менять его не даём.
+        let old = super::home_view(&family, false);
+        assert!(!old.can_change && old.note.contains("старее"), "{old:?}");
+        // Лончер и «всегда напрямую» адресов не различают: строка серая, и
+        // колонка исключений не обещает, даже если список записан.
+        let mut launched = AppRule::tunnel(AppTarget::Executable(r"C:\a.exe".into()));
+        launched.keep_home = family.keep_home.clone();
+        let view = super::home_view(&launched, true);
+        assert!(!view.can_change && !view.on && view.note.contains("лончер"), "{view:?}");
+        assert_eq!(super::where_to(&launched, &[], true), "в VPN");
+        let mut exempt = AppRule::exempt(AppTarget::Package("fox".to_owned()));
+        exempt.keep_home = family.keep_home.clone();
+        assert!(!super::home_view(&exempt, true).can_change);
+        assert_eq!(super::where_to(&exempt, &[], true), "всегда напрямую");
+        // Длинный список в меню обрезан, а не растягивает его на весь экран.
+        let many: Vec<String> = (0..60).map(|n| format!("198.51.{n}.0/24")).collect();
+        family.keep_home = IpNet::parse_list(&many.join(",")).unwrap();
+        assert_eq!(super::home_view(&family, true).note.chars().count(), super::MENU_LINE_LIMIT);
+        assert_eq!(super::addresses(1), "1 адрес");
+        assert_eq!(super::addresses(11), "11 адресов");
+        assert_eq!(super::addresses(21), "21 адрес");
+        assert_eq!(super::addresses(64), "64 адреса");
     }
 
     #[test]

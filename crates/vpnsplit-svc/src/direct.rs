@@ -138,6 +138,14 @@ pub fn select(
         .collect()
 }
 
+/// Прямое ли это соединение по слову человека: собеседник — в списке
+/// «адреса напрямую» правила (`AppRule::keep_home`). Такие не находка:
+/// переводить их в VPN не предлагают и сами не рвут.
+pub fn kept_home(direct: &Direct, kept: &HashMap<String, Vec<vpnsplit_core::IpNet>>) -> bool {
+    kept.get(&direct.rule)
+        .is_some_and(|nets| nets.iter().any(|net| net.contains(direct.connection.remote)))
+}
+
 /// Какие соединения из таблицы ещё живы — для чистки находок.
 pub fn alive(rows: &[Connection]) -> HashSet<Ident> {
     rows.iter().filter(|row| live(row)).map(ident).collect()
@@ -357,6 +365,26 @@ mod tests {
         assert_eq!(found[0].born, Some(100_000));
         // Своё правило у другого — его не просили.
         assert!(pick(&rows[10..11], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_connection_to_an_address_kept_home_is_not_a_finding() {
+        let other = Ipv4Addr::new(203, 0, 113, 9);
+        let rows = [
+            row(HOME, 50001, TELEGRAM, 100, tcptable::ESTABLISHED),
+            row(HOME, 50002, other, 100, tcptable::ESTABLISHED),
+        ];
+        let found = pick(&rows, &[]);
+        assert_eq!(found.len(), 2);
+        let nets = vpnsplit_core::IpNet::parse_list("149.154.160.0/20").unwrap();
+        // Список у своего правила — соединение с адресом из него прямое по
+        // слову человека; с прочими адресами — по-прежнему находка.
+        let own: HashMap<String, Vec<vpnsplit_core::IpNet>> = [("pkg:tg".to_owned(), nets.clone())].into();
+        assert!(kept_home(&found[0], &own) && !kept_home(&found[1], &own));
+        // Список чужого правила этому не указ.
+        let foreign: HashMap<String, Vec<vpnsplit_core::IpNet>> = [("pkg:chat".to_owned(), nets)].into();
+        assert!(!kept_home(&found[0], &foreign));
+        assert!(!kept_home(&found[0], &HashMap::new()));
     }
 
     #[test]

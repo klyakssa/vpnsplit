@@ -162,11 +162,166 @@ pub struct AppRule {
     /// неё было: ослаблять защиту молча при обновлении нельзя.
     #[serde(default = "block_by_default")]
     pub block_outside: bool,
+    /// «Адреса напрямую»: соединения приложения с этими адресами в VPN не
+    /// уводятся, а идут как у всей машины — через домашний интернет. Всё
+    /// остальное у приложения по-прежнему в VPN.
+    ///
+    /// Решается по адресу, не по имени: имя сайта приложение спрашивает
+    /// через VPN как обычно, и домашнему серверу имён ничего нового не
+    /// уходит. Цена — адреса надо знать и держать в порядке самому.
+    ///
+    /// Действует у правил пути B и только пока приложение ведётся в VPN.
+    /// Без VPN всё решает `block_outside`, как и раньше: исключение не
+    /// открывает сеть приложению, которому без VPN она закрыта. Путь A
+    /// привязывает сокет к туннелю целиком и адресов не различает.
+    ///
+    /// Поле появилось позже самих правил: без него список пуст. Запись,
+    /// которую не удалось прочитать как сеть, пропускается, а не роняет
+    /// весь список правил: потерянное исключение — это соединение через
+    /// VPN, то есть ошибка в безопасную сторону.
+    #[serde(default, deserialize_with = "nets_leniently", skip_serializing_if = "Vec::is_empty")]
+    pub keep_home: Vec<IpNet>,
 }
 
 /// Значение `block_outside` у политики без этого поля.
 fn block_by_default() -> bool {
     true
+}
+
+/// Сколько сетей «напрямую» бывает у одного правила. Список сверяется с
+/// каждым исходящим пакетом UDP приложения, а править его может любой
+/// вошедший пользователь — без предела он стал бы способом замедлить службу.
+pub const KEEP_HOME_MAX: usize = 64;
+
+/// Сеть IPv4: адрес и длина префикса. Пишется как `203.0.113.0/24`; один
+/// адрес — без префикса.
+///
+/// Биты адреса правее префикса обнулены всегда: `203.0.113.7/24` и
+/// `203.0.113.0/24` — одна сеть, и сравниваются они как равные.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct IpNet {
+    address: u32,
+    prefix: u8,
+}
+
+impl IpNet {
+    /// `None` — префикс не от 1 до 32. Сети «всё» (`/0`) не бывает: она
+    /// значила бы «всё приложение напрямую», а для этого есть правило
+    /// «всегда напрямую», которое так и называется.
+    pub fn new(address: std::net::Ipv4Addr, prefix: u8) -> Option<IpNet> {
+        if !(1..=32).contains(&prefix) {
+            return None;
+        }
+        let mask = u32::MAX << (32 - u32::from(prefix));
+        Some(IpNet { address: u32::from(address) & mask, prefix })
+    }
+
+    pub fn address(&self) -> std::net::Ipv4Addr {
+        std::net::Ipv4Addr::from(self.address)
+    }
+
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    /// Маска числом: единицы на месте префикса.
+    pub fn mask(&self) -> u32 {
+        u32::MAX << (32 - u32::from(self.prefix))
+    }
+
+    pub fn contains(&self, address: std::net::Ipv4Addr) -> bool {
+        u32::from(address) & self.mask() == self.address
+    }
+
+    /// Список сетей из строки, как её пишет человек: через запятую, точку
+    /// с запятой или пробел. Повторы убираются, порядок сохраняется.
+    /// Ошибка называет слово, которое не удалось прочитать.
+    pub fn parse_list(text: &str) -> Result<Vec<IpNet>, String> {
+        let mut nets: Vec<IpNet> = Vec::new();
+        for word in text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            if word.is_empty() {
+                continue;
+            }
+            let net: IpNet = word.parse()?;
+            if !nets.contains(&net) {
+                nets.push(net);
+            }
+        }
+        if nets.len() > KEEP_HOME_MAX {
+            return Err(format!(
+                "слишком много адресов: {}, а помещается {KEEP_HOME_MAX}. Соседние адреса можно \
+                 записать одной сетью, например 203.0.113.0/24",
+                nets.len()
+            ));
+        }
+        Ok(nets)
+    }
+
+    /// Список одной строкой — в том виде, в каком его читает `parse_list`.
+    pub fn list_text(nets: &[IpNet]) -> String {
+        nets.iter().map(IpNet::to_string).collect::<Vec<_>>().join(", ")
+    }
+}
+
+impl std::fmt::Display for IpNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.prefix == 32 {
+            write!(f, "{}", self.address())
+        } else {
+            write!(f, "{}/{}", self.address(), self.prefix)
+        }
+    }
+}
+
+impl std::str::FromStr for IpNet {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<IpNet, String> {
+        let (address, prefix) = match text.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (text, None),
+        };
+        let address: std::net::Ipv4Addr = address.parse().map_err(|_| {
+            format!("«{text}» — не адрес IPv4. Нужен адрес (203.0.113.7) или сеть (203.0.113.0/24)")
+        })?;
+        let prefix = match prefix {
+            None => 32,
+            Some(prefix) => prefix
+                .parse::<u8>()
+                .ok()
+                .filter(|prefix| (1..=32).contains(prefix))
+                .ok_or_else(|| format!("«{text}»: после черты нужна длина префикса от 1 до 32"))?,
+        };
+        IpNet::new(address, prefix).ok_or_else(|| format!("«{text}» — не сеть IPv4"))
+    }
+}
+
+impl Serialize for IpNet {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for IpNet {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<IpNet, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Читает `AppRule::keep_home`: непонятные записи пропускает, повторы
+/// убирает, лишнее сверх `KEEP_HOME_MAX` отбрасывает.
+fn nets_leniently<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<IpNet>, D::Error> {
+    let words = Vec::<String>::deserialize(deserializer)?;
+    let mut nets: Vec<IpNet> = Vec::new();
+    for word in &words {
+        if let Ok(net) = word.trim().parse::<IpNet>() {
+            if !nets.contains(&net) && nets.len() < KEEP_HOME_MAX {
+                nets.push(net);
+            }
+        }
+    }
+    Ok(nets)
 }
 
 impl AppRule {
@@ -178,6 +333,7 @@ impl AppRule {
             mechanism: None,
             vpn: None,
             block_outside: true,
+            keep_home: Vec::new(),
         }
     }
 
@@ -197,6 +353,7 @@ impl AppRule {
             mechanism: Some(Mechanism::Divert),
             vpn: None,
             block_outside: true,
+            keep_home: Vec::new(),
         }
     }
 
@@ -212,6 +369,7 @@ impl AppRule {
             mechanism: Some(Mechanism::Divert),
             vpn: None,
             block_outside: true,
+            keep_home: Vec::new(),
         }
     }
 
@@ -225,6 +383,12 @@ impl AppRule {
     /// запуска, и «пойти напрямую» значило бы перезапустить приложение.
     pub fn blocks_outside(&self) -> bool {
         self.block_outside || self.mechanism() == Mechanism::Inject
+    }
+
+    /// Исполняются ли у правила «адреса напрямую» — на деле, а не по
+    /// записи: список есть, и правило ведёт перехват (путь B) в VPN.
+    pub fn keeps_home(&self) -> bool {
+        !self.keep_home.is_empty() && self.mechanism() == Mechanism::Divert && self.routing == Routing::Tunnel
     }
 }
 
@@ -311,6 +475,18 @@ impl Policy {
                     && !rule.blocks_outside()
             })
             .map(|rule| rule.target.key())
+            .collect()
+    }
+
+    /// «Адреса напрямую» правил пути B: имя правила (`AppTarget::key`) и
+    /// его сети. Правила без таких адресов в список не входят. У пути A и у
+    /// правил «всегда напрямую» список не исполняется, и их здесь нет —
+    /// иначе журнал обещал бы то, чего перехват не делает.
+    pub fn keep_home(&self) -> Vec<(String, Vec<IpNet>)> {
+        self.rules
+            .iter()
+            .filter(|rule| rule.keeps_home())
+            .map(|rule| (rule.target.key(), rule.keep_home.clone()))
             .collect()
     }
 
@@ -564,6 +740,102 @@ mod tests {
         let back: Policy = serde_json::from_str(&serde_json::to_string(&policy).unwrap()).unwrap();
         assert_eq!(back, policy);
         assert!(back.rules.iter().all(|rule| rule.routing == Routing::Direct));
+    }
+
+    #[test]
+    fn a_net_is_read_the_way_people_write_it() {
+        let net: IpNet = "203.0.113.0/24".parse().unwrap();
+        assert!(net.contains("203.0.113.200".parse().unwrap()));
+        assert!(!net.contains("203.0.114.1".parse().unwrap()));
+        assert_eq!(net.to_string(), "203.0.113.0/24");
+        // Один адрес — без префикса, и пишется обратно так же.
+        let one: IpNet = "198.51.100.7".parse().unwrap();
+        assert_eq!((one.prefix(), one.to_string().as_str()), (32, "198.51.100.7"));
+        assert!(one.contains("198.51.100.7".parse().unwrap()));
+        assert!(!one.contains("198.51.100.8".parse().unwrap()));
+        // Биты правее префикса не значат ничего: это одна и та же сеть.
+        assert_eq!("203.0.113.77/24".parse::<IpNet>().unwrap(), net);
+        assert_eq!(net.mask(), 0xFFFF_FF00);
+        assert_eq!(net.address(), std::net::Ipv4Addr::new(203, 0, 113, 0));
+    }
+
+    #[test]
+    fn what_is_not_a_net_is_refused_with_the_word_named() {
+        for bad in ["", "example.com", "203.0.113.0/33", "203.0.113.0/", "203.0.113/24", "1.2.3.4/x", "::1"] {
+            let error = bad.parse::<IpNet>().unwrap_err();
+            assert!(error.contains(&format!("«{bad}»")), "{bad}: {error}");
+        }
+        // «Всё» — не сеть для списка: это было бы «всё приложение напрямую».
+        assert!("0.0.0.0/0".parse::<IpNet>().is_err());
+        assert_eq!(IpNet::new(std::net::Ipv4Addr::new(1, 2, 3, 4), 0), None);
+    }
+
+    #[test]
+    fn a_list_is_split_on_whatever_people_put_between() {
+        let nets = IpNet::parse_list(" 203.0.113.0/24, 198.51.100.7;192.0.2.1\n203.0.113.9/24 ").unwrap();
+        // Повтор той же сети (другими битами узла) убран, порядок сохранён.
+        assert_eq!(IpNet::list_text(&nets), "203.0.113.0/24, 198.51.100.7, 192.0.2.1");
+        assert_eq!(IpNet::parse_list(&IpNet::list_text(&nets)).unwrap(), nets);
+        assert!(IpNet::parse_list("  ,; ").unwrap().is_empty());
+        assert!(IpNet::parse_list("203.0.113.1, сайт.рф").unwrap_err().contains("«сайт.рф»"));
+        let many: Vec<String> = (0..=KEEP_HOME_MAX).map(|n| format!("198.51.{n}.1")).collect();
+        assert!(IpNet::parse_list(&many.join(" ")).unwrap_err().contains("слишком много"));
+        assert_eq!(IpNet::parse_list(&many[1..].join(" ")).unwrap().len(), KEEP_HOME_MAX);
+    }
+
+    #[test]
+    fn addresses_kept_home_survive_json_and_old_policies_have_none() {
+        let mut rule = AppRule::tunnel_family(AppTarget::Package("Some.App_abc".to_owned()));
+        rule.keep_home = IpNet::parse_list("203.0.113.0/24 198.51.100.7").unwrap();
+        let policy = Policy { rules: vec![rule], ..Policy::default() };
+        let text = serde_json::to_string(&policy).unwrap();
+        assert!(text.contains(r#""keep_home":["203.0.113.0/24","198.51.100.7"]"#), "{text}");
+        let back: Policy = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, policy);
+        assert_eq!(back.keep_home(), vec![("pkg:some.app_abc".to_owned(), policy.rules[0].keep_home.clone())]);
+        // Политика прежней версии: поля нет — списка нет, и в записи пустой
+        // список не появляется (прежняя служба читает её как раньше).
+        let old = r#"{"mode":"OnlySelected","rules":[
+            {"target":{"Package":"Some.App_abc"},"routing":"Tunnel","include_children":true,"mechanism":"Divert"}
+        ]}"#;
+        let old: Policy = serde_json::from_str(old).unwrap();
+        assert!(old.rules[0].keep_home.is_empty() && old.keep_home().is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("keep_home"));
+    }
+
+    #[test]
+    fn a_bad_entry_loses_itself_and_not_the_whole_list_of_rules() {
+        // Файл правили руками и ошиблись в одном адресе: остальное читается,
+        // а пропавшее исключение — это соединение через VPN, не мимо него.
+        let text = r#"{"mode":"OnlySelected","rules":[
+            {"target":{"Package":"A_1"},"routing":"Tunnel","include_children":true,"mechanism":"Divert",
+             "keep_home":["203.0.113.0/24","не адрес","0.0.0.0/0"," 198.51.100.7 ","203.0.113.5/24"]}
+        ]}"#;
+        let policy: Policy = serde_json::from_str(text).unwrap();
+        assert_eq!(IpNet::list_text(&policy.rules[0].keep_home), "203.0.113.0/24, 198.51.100.7");
+        let many: Vec<String> = (0..200).map(|n| format!("\"198.51.{n}.1\"")).collect();
+        let text = format!(
+            r#"{{"mode":"OnlySelected","rules":[{{"target":{{"Package":"A_1"}},"routing":"Tunnel",
+               "include_children":true,"mechanism":"Divert","keep_home":[{}]}}]}}"#,
+            many.join(",")
+        );
+        let policy: Policy = serde_json::from_str(&text).unwrap();
+        assert_eq!(policy.rules[0].keep_home.len(), KEEP_HOME_MAX);
+    }
+
+    #[test]
+    fn only_path_b_rules_into_the_vpn_keep_addresses_home() {
+        let nets = IpNet::parse_list("203.0.113.0/24").unwrap();
+        let mut launcher = AppRule::tunnel(AppTarget::Executable(PathBuf::from(r"C:\app.exe")));
+        launcher.keep_home = nets.clone();
+        let mut exempt = AppRule::exempt(AppTarget::Package("B_1".to_owned()));
+        exempt.keep_home = nets.clone();
+        let mut led = AppRule::tunnel_family(AppTarget::Executable(PathBuf::from(r"C:\Led.exe")));
+        led.keep_home = nets.clone();
+        let bare = AppRule::tunnel_family(AppTarget::Package("C_1".to_owned()));
+        assert!(!launcher.keeps_home() && !exempt.keeps_home() && !bare.keeps_home() && led.keeps_home());
+        let policy = Policy { rules: vec![launcher, exempt, led, bare], ..Policy::default() };
+        assert_eq!(policy.keep_home(), vec![(r"exe:c:\led.exe".to_owned(), nets)]);
     }
 
     #[test]

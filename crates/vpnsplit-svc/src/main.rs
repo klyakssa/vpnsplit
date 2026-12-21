@@ -41,6 +41,7 @@ fn main() -> ExitCode {
         "remove" => edit_policy(args.get(1), false, false),
         "move" => move_to_tunnel(args.get(1)),
         "block" => set_block(args.get(1), args.get(2)),
+        "home" => set_home(args.get(1), &args[args.len().min(2)..]),
         "vpn" => own_vpn(args.get(1), args.get(2), args.get(3)),
         // Проверить сейчас может только служба: ставит обновление она.
         "update" if args.get(1).map(String::as_str) == Some("now") => {
@@ -125,6 +126,11 @@ fn print_help() {
     println!("  remove ЦЕЛЬ      убрать приложение");
     println!("  block ЦЕЛЬ off   без VPN приложение ходит напрямую, а не блокируется (путь B);");
     println!("                   block ЦЕЛЬ on — снова блокировать, как по умолчанию");
+    println!("  home ЦЕЛЬ АДРЕСА адреса напрямую: соединения приложения с ними идут мимо VPN,");
+    println!("                   через домашний интернет, остальное — в VPN как раньше (путь B,");
+    println!("                   пока VPN поднят). АДРЕСА — адреса и сети IPv4 через запятую или");
+    println!("                   пробел: 203.0.113.7 198.51.100.0/24. Список заменяется целиком;");
+    println!("                   home ЦЕЛЬ none — убрать, home ЦЕЛЬ — показать");
     println!("  move ЦЕЛЬ        перевести в VPN соединения приложения, которые идут мимо него");
     println!("                   (открыты, пока VPN не было или служба не работала): служба их");
     println!("                   оборвёт, и приложение переподключится уже через VPN. Сколько");
@@ -758,6 +764,14 @@ fn show_policy() -> Result<(), String> {
                         ""
                     }
                 );
+                if rule.keeps_home() {
+                    println!("          адреса напрямую: {}", vpnsplit_core::IpNet::list_text(&rule.keep_home));
+                } else if !rule.keep_home.is_empty() {
+                    println!(
+                        "          адреса напрямую записаны, но не действуют (нужен путь B в VPN): {}",
+                        vpnsplit_core::IpNet::list_text(&rule.keep_home)
+                    );
+                }
             }
             if !p.rules.is_empty() {
                 println!();
@@ -1198,6 +1212,65 @@ fn set_block(what: Option<&String>, value: Option<&String>) -> Result<(), String
             } else {
                 println!("{name}: без VPN ходит напрямую; когда VPN поднимется, его прямые");
                 println!("соединения можно перевести в VPN — окно спросит, или vpnsplit-svc move");
+            }
+            Ok(())
+        }
+        Response::Error(e) => Err(refusal(e)),
+        other => Err(format!("неожиданный ответ: {other:?}")),
+    }
+}
+
+/// «Адреса напрямую» у правила пути B: показать, заменить или убрать.
+fn set_home(what: Option<&String>, words: &[String]) -> Result<(), String> {
+    let what = what.ok_or("нужно приложение из списка, а за ним адреса (или none, чтобы убрать)")?;
+    let mut policy = match ask(&Request::GetPolicy)? {
+        Response::Policy(p) => p,
+        other => return Err(format!("неожиданный ответ: {other:?}")),
+    };
+    let key = find_rule(&policy, what)?.target.key();
+    let Some(rule) = policy.rules.iter_mut().find(|rule| rule.target.key() == key) else {
+        return Err(format!("«{what}» в списке нет"));
+    };
+    let name = rule.target.display_name();
+    if words.is_empty() {
+        if rule.keep_home.is_empty() {
+            println!("{name}: адресов напрямую нет — в VPN идёт всё");
+        } else {
+            println!("{name}: напрямую — {}", vpnsplit_core::IpNet::list_text(&rule.keep_home));
+        }
+        return Ok(());
+    }
+    let nets = match words {
+        [only] if only == "none" => Vec::new(),
+        _ => vpnsplit_core::IpNet::parse_list(&words.join(" "))?,
+    };
+    if !nets.is_empty() {
+        if rule.routing != vpnsplit_core::Routing::Tunnel {
+            return Err(format!("{name} и так идёт напрямую, мимо VPN: исключать ему нечего"));
+        }
+        if rule.mechanism() != vpnsplit_core::Mechanism::Divert {
+            return Err(format!(
+                "{name} запускается через лончер (путь A): его сокеты привязаны к туннелю целиком, \
+                 и адресов он не различает. Адреса напрямую есть у приложений, которые ведёт \
+                 перехват (addb)"
+            ));
+        }
+        // Старая служба поле не знает и выбросит при сохранении — тогда
+        // «напрямую» было бы обещанием, которого никто не выполнит.
+        let known = matches!(ask(&Request::GetStatus)?, Response::Status(s) if s.keep_home);
+        if !known {
+            return Err("служба старее этой настройки — обнови программу установщиком vpnsplit-setup.exe".to_owned());
+        }
+    }
+    rule.keep_home = nets.clone();
+    match ask(&Request::SetPolicy(policy))? {
+        Response::Ok => {
+            if nets.is_empty() {
+                println!("{name}: адресов напрямую больше нет — новые соединения идут в VPN все");
+            } else {
+                println!("{name}: напрямую, мимо VPN — {}", vpnsplit_core::IpNet::list_text(&nets));
+                println!("Действует на новые соединения, пока VPN поднят. Уже открытые доживают как шли;");
+                println!("чтобы всё пошло по-новому сразу, перезапусти приложение.");
             }
             Ok(())
         }

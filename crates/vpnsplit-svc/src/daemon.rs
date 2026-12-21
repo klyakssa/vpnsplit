@@ -2191,6 +2191,7 @@ impl Shared {
                     local: seen.local,
                     udp: seen.udp,
                     bypass: seen.bypass,
+                    kept: seen.kept,
                     direct,
                     direct_epoch,
                 })
@@ -2214,6 +2215,7 @@ impl Shared {
             updates: Some(updates),
             per_rule_block: true,
             exempt_rules: true,
+            keep_home: true,
         };
         drop(state);
         // DNS подключения — для лончера: он передаст его hook.dll. В
@@ -2340,13 +2342,14 @@ impl Shared {
         if shared.leaving.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
-        let (targets, exempt, mode, open) = {
+        let (targets, exempt, mode, open, kept) = {
             let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 state.policy.divert_targets(),
                 state.policy.exempt_targets(),
                 state.policy.mode,
                 state.policy.direct_when_down(),
+                state.policy.keep_home(),
             )
         };
         if mode != vpnsplit_core::Mode::OnlySelected && !targets.is_empty() {
@@ -2406,6 +2409,7 @@ impl Shared {
         match shared.engine() {
             Some(engine) if !engine.is_broken() => {
                 engine.set_open(open);
+                engine.set_kept(kept);
                 engine.retarget(watch);
                 // Движок работает — простоя нет (и запреты на его время,
                 // если остались, снимет `refresh_engine`). Но, пока он
@@ -2492,6 +2496,8 @@ impl Shared {
         Shared::watch_breakdown(shared, &engine);
         // Кому без VPN можно напрямую — тоже до первого пакета.
         engine.set_open(open);
+        // И какие адреса каким правилам оставлять напрямую.
+        engine.set_kept(kept);
         // И дорожки — до начала: первое же соединение должно уйти в своё
         // подключение, а не в то, которое нашлось.
         {

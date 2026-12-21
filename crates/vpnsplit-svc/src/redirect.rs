@@ -58,7 +58,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use crate::lanes::{self, Lanes};
-use vpnsplit_core::AppTarget;
+use vpnsplit_core::{AppTarget, IpNet};
 use vpnsplit_net::{divert, iface, ipv4, proc, routes, tcptable};
 
 /// Фильтр статической ручки. `tcp.Syn and not tcp.Ack` — только самое
@@ -740,6 +740,10 @@ pub struct Stats {
     /// Пакетов наших приложений, выпущенных напрямую, пока вести их было
     /// некуда: так велит правило со снятым «блокировать, если не через VPN».
     pub bypassed: usize,
+    /// Пакетов наших приложений, оставленных напрямую по списку «адреса
+    /// напрямую» их правила (`AppRule::keep_home`): начал соединений TCP и
+    /// пакетов UDP.
+    pub kept: usize,
     /// Детей наших процессов, не принятых по правилу «всегда напрямую».
     pub exempt_refused: usize,
     /// Неудачных приёмов с ручек перехвата (кроме штатного конца при
@@ -779,6 +783,10 @@ pub struct Traffic {
     /// Соединений, отпущенных напрямую, пока VPN правила не было, — по
     /// выбору человека (`AppRule::block_outside`). Не утечка: так велено.
     pub bypass: u64,
+    /// Соединений с адресами из списка «адреса напрямую» правила
+    /// (`AppRule::keep_home`), оставленных напрямую. Не утечка: адреса
+    /// назвал человек.
+    pub kept: u64,
     /// Соединений по IPv6. Путь B их не ведёт вовсе; на машине, где IPv6
     /// маршрутизируется, каждое такое — мимо туннеля.
     pub v6: u64,
@@ -795,6 +803,7 @@ impl Traffic {
         self.past += other.past;
         self.before += other.before;
         self.bypass += other.bypass;
+        self.kept += other.kept;
         self.v6 += other.v6;
         self.local += other.local;
         self.udp += other.udp;
@@ -819,8 +828,9 @@ impl Traffic {
     /// за эти соединения служба не ручается, она лишь знает, что с
     /// домашнего адреса пакет самого приложения не уходил.
     ///
-    /// Отпущенные напрямую по выбору правила (`bypass`) сюда не входят: их
-    /// начало служба видела и выпустила сама.
+    /// Отпущенные напрямую по выбору правила (`bypass`) и по его списку
+    /// адресов (`kept`) сюда не входят: их начало служба видела и выпустила
+    /// сама.
     pub fn unseen(&self) -> u64 {
         self.counts().unseen()
     }
@@ -837,6 +847,7 @@ impl Traffic {
             past: self.past,
             before: self.before,
             bypass: self.bypass,
+            kept: self.kept,
             v6: self.v6,
             local: self.local,
             udp: self.udp,
@@ -1155,6 +1166,15 @@ pub struct Engine {
     /// спрашивает, не напрямую ли ему, — и в обычном случае (выбора никто не
     /// снимал) ответ должен стоить одно чтение, а не два замка.
     any_open: AtomicBool,
+    /// «Адреса напрямую» правил (`Policy::keep_home`): имя правила и его
+    /// сети. Соединения процессов правила с этими адресами в туннель не
+    /// уводятся. Замок берётся сам по себе или под `inner`, никогда — перед
+    /// ним.
+    kept: Mutex<std::collections::HashMap<String, Vec<IpNet>>>,
+    /// Есть ли такие списки вообще. Вопрос «не напрямую ли этому адресу»
+    /// задаётся на каждое начало соединения и каждый пакет UDP наших
+    /// приложений, и без списков он должен стоить одно чтение.
+    any_kept: AtomicBool,
     /// Правила, у которых VPN сейчас поднят. По перемене видно, что VPN
     /// правила поднялся, — тогда ищутся его прямые соединения. Замок берётся
     /// сам по себе.
@@ -1716,6 +1736,8 @@ impl Engine {
             other_source_budget: std::sync::atomic::AtomicUsize::new(OTHER_SOURCE_CHECKS),
             open: Mutex::new(std::collections::HashSet::new()),
             any_open: AtomicBool::new(false),
+            kept: Mutex::new(std::collections::HashMap::new()),
+            any_kept: AtomicBool::new(false),
             up: Mutex::new(std::collections::HashSet::new()),
             direct: Mutex::new(direct::Ledger::default()),
             takeover: Mutex::new(None),
@@ -1807,6 +1829,9 @@ impl Engine {
                     "; пакетов напрямую без VPN по выбору правил {}",
                     stats.bypassed
                 ));
+            }
+            if stats.kept > 0 {
+                line.push_str(&format!("; пакетов напрямую по спискам адресов правил {}", stats.kept));
             }
             if stats.exempt_refused > 0 {
                 line.push_str(&format!(
@@ -2624,6 +2649,84 @@ impl Engine {
         direct
     }
 
+    /// «Адреса напрямую» правил. Зовёт служба при каждой правке списка.
+    ///
+    /// Действует на новые соединения. Уже уведённое в VPN соединение с
+    /// адресом, который только что внесли в список, так и идёт через VPN,
+    /// пока не закроется: переписать адрес установленному TCP нельзя (см.
+    /// `direct`). Соединение с адресом, который из списка убрали, так же
+    /// доживает напрямую.
+    pub fn set_kept(&self, rules: Vec<(String, Vec<IpNet>)>) {
+        let fresh: std::collections::HashMap<String, Vec<IpNet>> =
+            rules.into_iter().filter(|(_, nets)| !nets.is_empty()).collect();
+        let changed = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *kept != fresh;
+            *kept = fresh.clone();
+            self.any_kept.store(!kept.is_empty(), Ordering::Release);
+            changed
+        };
+        if changed {
+            let mut lines: Vec<String> = fresh
+                .iter()
+                .map(|(rule, nets)| format!("{rule} → {}", IpNet::list_text(nets)))
+                .collect();
+            lines.sort();
+            self.store.log(&if lines.is_empty() {
+                "путь B: адресов напрямую нет ни у одного правила — в VPN уводится всё".to_owned()
+            } else {
+                format!("путь B: адреса напрямую (мимо VPN, пока он поднят): {}", lines.join("; "))
+            });
+        }
+    }
+
+    /// Оставить ли это соединение процесса напрямую: адрес есть в списке
+    /// «адреса напрямую» его правила.
+    ///
+    /// Зовётся на каждое начало соединения наших приложений. Без списков —
+    /// одно чтение; со списками сначала дешёвый вопрос без родословной:
+    /// есть ли адрес хоть в одном списке. Обычно нет — и замок `inner` не
+    /// берётся.
+    fn keeps_home(&self, pid: u32, remote: Ipv4Addr) -> bool {
+        if !self.any_kept.load(Ordering::Acquire) {
+            return false;
+        }
+        let anywhere = self
+            .kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|nets| nets.iter().any(|net| net.contains(remote)));
+        if !anywhere {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.family.rule_of(pid).is_some_and(|rule| self.rule_keeps_home(rule, remote))
+    }
+
+    /// Есть ли адрес в списке «адреса напрямую» этого правила.
+    fn rule_keeps_home(&self, rule: &str, remote: Ipv4Addr) -> bool {
+        self.kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(rule)
+            .is_some_and(|nets| nets.iter().any(|net| net.contains(remote)))
+    }
+
+    /// То же для пакета UDP с нашего порта: хозяин порта уже известен.
+    fn port_keeps_home(&self, local_port: u16, remote: Ipv4Addr) -> bool {
+        if !self.any_kept.load(Ordering::Acquire) {
+            return false;
+        }
+        let pid = self
+            .udp_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&local_port)
+            .map(|port| port.pid);
+        pid.is_some_and(|pid| self.keeps_home(pid, remote))
+    }
+
     /// Правила, у которых VPN поднят прямо сейчас. Настоящее положение, а не
     /// проверка отказа: та — понарошку.
     fn lanes_up(&self) -> std::collections::HashSet<String> {
@@ -2758,14 +2861,22 @@ impl Engine {
         // Время создания — только из родословной. Не знает она его — так и
         // остаётся: такое соединение не рвётся (см. `direct::Direct::born`).
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        direct::select(
+        let mut found = direct::select(
             rows,
             home,
             &tunnels,
             |pid| inner.family.rule_of(pid).map(|rule| (rule.to_owned(), inner.family.born(pid))),
             |rule| rules.iter().any(|wanted| wanted == rule),
             |key| inner.table.contains(key),
-        )
+        );
+        // Соединения с адресами из списка «адреса напрямую» правила прямые
+        // по слову человека: переводить их в VPN не предлагаем и сами не
+        // рвём.
+        if self.any_kept.load(Ordering::Acquire) {
+            let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            found.retain(|direct| !direct::kept_home(direct, &kept));
+        }
+        found
     }
 
     /// Найти прямые соединения правил и записать находку. Новая находка —
@@ -4457,6 +4568,30 @@ impl Engine {
                         // соединение отклоняется, даже если рядом
                         // работает туннель другого правила.
                         match place.tunnel().and(self.tunnel_for(pid)) {
+                            // Адрес из списка «адреса напрямую» правила:
+                            // начало уходит как есть, домашним адресом, и
+                            // поток в таблицу не заносится — переписывать
+                            // его не нужно. Только пока VPN правила поднят:
+                            // без VPN решает «блокировать, если не через
+                            // VPN», и исключение сеть не открывает.
+                            Some(_) if self.keeps_home(pid, key.remote) => {
+                                if !inside {
+                                    self.note_kept(pid, &key);
+                                }
+                                let count = {
+                                    let mut stats =
+                                        self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                                    stats.kept += 1;
+                                    stats.kept
+                                };
+                                if count <= 8 {
+                                    self.store.log(&format!(
+                                        "путь B: адрес из списка «напрямую» у правила — не увожу: \
+                                         {}:{} → {}:{}, процесс {pid}",
+                                        home.source, local_port, key.remote, remote_port
+                                    ));
+                                }
+                            }
                             Some(tunnel) => {
                                 // Процесс мог завершиться (или потерять
                                 // правило) между опознанием и этой
@@ -4717,6 +4852,23 @@ impl Engine {
             recent.push_back(*key);
         }
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).entry(pid).or_default().bypass += 1;
+    }
+
+    /// Начало соединения оставлено напрямую по списку адресов правила:
+    /// записать за хозяином. Повтор того же начала — не второе соединение
+    /// (та же память, что у `note_passed`).
+    fn note_kept(&self, pid: u32, key: &flows::Key) {
+        {
+            let mut recent = self.passed_recent.lock().unwrap_or_else(|e| e.into_inner());
+            if recent.contains(key) {
+                return;
+            }
+            if recent.len() >= PASSED_MEMORY {
+                recent.pop_front();
+            }
+            recent.push_back(*key);
+        }
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).entry(pid).or_default().kept += 1;
     }
 
     /// Начало соединения ушло не с домашнего адреса. Подменять здесь
@@ -5584,6 +5736,12 @@ impl Engine {
                 if let Some((local_port, remote_port)) = header.ports() {
                     match self.udp_ours(local_port, header.destination(), remote_port) {
                         Some(true) => match place.tunnel().and(self.udp_tunnel(local_port)) {
+                            // Адрес из списка «адреса напрямую» правила:
+                            // пакет уходит как есть. Порт остаётся нашим —
+                            // его пакеты на прочие адреса идут в туннель.
+                            Some(_) if self.port_keeps_home(local_port, header.destination()) => {
+                                self.stats.lock().unwrap_or_else(|e| e.into_inner()).kept += 1;
+                            }
                             Some(tunnel) => {
                                 let remote = header.destination();
                                 header.set_source(tunnel);
@@ -5828,7 +5986,7 @@ pub fn describe(stats: &Stats) -> String {
     } else {
         0
     };
-    let waits = format!(
+    let mut waits = format!(
         "; ожиданий запуска {} (в среднем {wait} мкс, худшее {} мкс; не дождались {}, \
          оказались нашими {}); начал соединений без хозяина {} (нашёлся со второй попытки \
          у {}); своих не с домашнего адреса {}; таблица ядра не прочиталась {}; напрямую без VPN по \
@@ -5843,6 +6001,9 @@ pub fn describe(stats: &Stats) -> String {
         stats.table_unread,
         stats.bypassed
     );
+    if stats.kept > 0 {
+        waits.push_str(&format!("; напрямую по спискам адресов правил {}", stats.kept));
+    }
     let line = format!(
         "начал соединений видено {} (из них подсунутых {}), решений {}, \
          переписано наружу {}, обратно {}, пропущено {}, \
@@ -6012,7 +6173,7 @@ mod tests {
         note(&mut traffic, IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111)));
         assert_eq!(
             traffic,
-            Traffic { connects: 2, led: 0, past: 0, before: 0, bypass: 0, v6: 1, local: 2, udp: 0 }
+            Traffic { connects: 2, led: 0, past: 0, before: 0, bypass: 0, kept: 0, v6: 1, local: 2, udp: 0 }
         );
     }
 
@@ -6401,6 +6562,59 @@ mod tests {
     fn a_panic_without_text_is_named_so() {
         let payload: Box<dyn std::any::Any + Send> = Box::new(42u32);
         assert_eq!(panic_text(&*payload), "без текста");
+    }
+
+    /// «Адреса напрямую» действуют у своего правила и только на свои адреса:
+    /// чужому правилу и постороннему процессу тот же адрес — как всем.
+    #[test]
+    fn an_address_kept_home_is_kept_only_for_the_rule_that_lists_it() {
+        let dir = std::env::temp_dir().join(format!("vpnsplit-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::new(Store::scratch(dir.clone()), Watch::Needle("проба".to_owned()), None, None);
+        // Номера, каких у живых процессов не бывает (они кратны четырём).
+        let (chat, other, stranger) = (4_000_001, 4_000_002, 4_000_003);
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            assert!(inner.family.started(chat, 4, Some("pkg:chat")));
+            assert!(inner.family.started(other, 4, Some("pkg:other")));
+        }
+        let listed = Ipv4Addr::new(203, 0, 113, 40);
+        let outside = Ipv4Addr::new(203, 0, 114, 40);
+        // Списков нет — никому ничего.
+        assert!(!engine.keeps_home(chat, listed));
+        engine.set_kept(vec![
+            ("pkg:chat".to_owned(), IpNet::parse_list("203.0.113.0/24, 198.51.100.7").unwrap()),
+            ("pkg:empty".to_owned(), Vec::new()),
+        ]);
+        assert!(engine.keeps_home(chat, listed));
+        assert!(engine.keeps_home(chat, Ipv4Addr::new(198, 51, 100, 7)));
+        assert!(!engine.keeps_home(chat, outside));
+        assert!(!engine.keeps_home(chat, Ipv4Addr::new(198, 51, 100, 8)));
+        assert!(!engine.keeps_home(other, listed), "список чужого правила — не указ");
+        assert!(!engine.keeps_home(stranger, listed), "процесс не под правилом");
+        // Порт UDP — по хозяину порта; порт без хозяина ничей.
+        let now = Instant::now();
+        engine.udp_ports.lock().unwrap().insert(
+            50_000,
+            UdpPort { pid: chat, ours: Some(true), checked: now, used: now, direct: None, tally: UdpTally::default() },
+        );
+        assert!(engine.port_keeps_home(50_000, listed));
+        assert!(!engine.port_keeps_home(50_000, outside));
+        assert!(!engine.port_keeps_home(50_001, listed));
+        // Начало соединения считается один раз, повтор потерявшегося — нет.
+        let key = flows::Key { protocol: ipv4::PROTO_TCP, local_port: 50_100, remote: listed, remote_port: 443 };
+        engine.note_kept(chat, &key);
+        engine.note_kept(chat, &key);
+        let traffic = engine.seen.lock().unwrap().get(&chat).copied().unwrap();
+        assert_eq!(traffic.kept, 1);
+        // Оставленное по списку — не «до службы не дошло».
+        assert_eq!(Traffic { connects: 3, led: 2, kept: 1, ..Traffic::default() }.unseen(), 0);
+        // Список сняли — адрес снова как все.
+        engine.set_kept(Vec::new());
+        assert!(!engine.keeps_home(chat, listed));
+        assert!(!engine.port_keeps_home(50_000, listed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Служба узнаёт о поломке раньше, чем отпущены ручки сломавшегося

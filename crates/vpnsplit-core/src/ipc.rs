@@ -426,6 +426,11 @@ pub struct Status {
     /// всё равно уведёт в VPN. Окно тогда такой выбор не предлагает.
     #[serde(default)]
     pub exempt_rules: bool,
+    /// Служба исполняет «адреса напрямую» у правил (`AppRule::keep_home`).
+    /// Ложь — служба старее: список она при сохранении выбросит и поведёт
+    /// эти адреса в VPN, как всё остальное. Окно тогда его не предлагает.
+    #[serde(default)]
+    pub keep_home: bool,
 }
 
 /// Обновления глазами службы — для окна «Настройки…».
@@ -487,6 +492,10 @@ pub struct RuleTraffic {
     /// Это не утечка и не чужой перехват — отдельное число.
     #[serde(default)]
     pub bypass: u64,
+    /// Соединений, оставленных напрямую по списку «адреса напрямую» правила
+    /// (`AppRule::keep_home`). Тоже не утечка: адреса назвал человек.
+    #[serde(default)]
+    pub kept: u64,
     /// Сколько соединений приложения идут мимо VPN прямо сейчас: открыты,
     /// пока VPN не было или служба не работала. Их можно перевести в VPN
     /// (`Request::MoveToTunnel`). Служба ищет их, когда VPN приложения
@@ -527,6 +536,7 @@ impl RuleTraffic {
             past: self.past,
             before: self.before,
             bypass: self.bypass,
+            kept: self.kept,
             v6: self.v6,
             local: self.local,
             udp: self.udp,
@@ -544,6 +554,8 @@ pub struct Counts {
     pub before: u64,
     /// Отпущено напрямую, пока VPN не было, по выбору правила.
     pub bypass: u64,
+    /// Оставлено напрямую по списку адресов правила.
+    pub kept: u64,
     pub v6: u64,
     pub local: u64,
     pub udp: u64,
@@ -551,9 +563,14 @@ pub struct Counts {
 
 impl Counts {
     /// Соединений наружу, начала которых служба не видела: ни уведено, ни
-    /// отпущено как чужое, ни отпущено напрямую по выбору правила.
+    /// отпущено как чужое, ни отпущено напрямую по выбору правила или по
+    /// его списку адресов.
     pub fn unseen(&self) -> u64 {
-        self.connects.saturating_sub(self.led).saturating_sub(self.past).saturating_sub(self.bypass)
+        self.connects
+            .saturating_sub(self.led)
+            .saturating_sub(self.past)
+            .saturating_sub(self.bypass)
+            .saturating_sub(self.kept)
     }
 }
 
@@ -580,7 +597,7 @@ pub fn describe_traffic(
     local: u64,
     udp: u64,
 ) -> String {
-    describe_counts(&Counts { connects, led, past, before, bypass: 0, v6, local, udp })
+    describe_counts(&Counts { connects, led, past, before, bypass: 0, kept: 0, v6, local, udp })
 }
 
 /// То же, что `describe_traffic`, со всеми счётчиками разом — и с пятым
@@ -588,8 +605,11 @@ pub fn describe_traffic(
 /// не было. Он назван отдельно и спокойно: это не утечка (так велел
 /// человек) и не чужой перехват. Без него такие соединения попадали бы в
 /// «до службы не дошло», и объяснение при этом числе было бы неправдой.
+///
+/// Шестой — соединения с адресами из списка «адреса напрямую» правила:
+/// по той же причине и теми же спокойными словами.
 pub fn describe_counts(counts: &Counts) -> String {
-    let Counts { connects, led, past, before, bypass, v6, local, udp } = *counts;
+    let Counts { connects, led, past, before, bypass, kept, v6, local, udp } = *counts;
     let unseen = counts.unseen();
     let mut text = format!("соединений наружу {connects}, уведено в туннель {led}");
     if past > 0 {
@@ -597,6 +617,9 @@ pub fn describe_counts(counts: &Counts) -> String {
     }
     if bypass > 0 {
         text.push_str(&format!(", напрямую без VPN (так выбрано) {bypass}"));
+    }
+    if kept > 0 {
+        text.push_str(&format!(", напрямую по списку адресов {kept}"));
     }
     if unseen > 0 {
         text.push_str(&format!(", до службы не дошло {unseen}"));
@@ -636,6 +659,7 @@ impl Default for Status {
             updates: None,
             per_rule_block: false,
             exempt_rules: false,
+            keep_home: false,
         }
     }
 }
@@ -822,6 +846,31 @@ mod tests {
             describe_counts(&Counts { connects: 4, led: 4, ..Counts::default() }),
             describe_traffic(4, 4, 0, 0, 0, 0, 0)
         );
+    }
+
+    #[test]
+    fn connections_kept_home_by_the_address_list_are_neither_a_leak_nor_unseen() {
+        // У правила список «адреса напрямую»: два соединения из семи ушли
+        // на такие адреса. Это не утечка и не чужой перехват.
+        let counts = Counts { connects: 7, led: 5, kept: 2, ..Counts::default() };
+        assert_eq!(counts.unseen(), 0);
+        let text = describe_counts(&counts);
+        assert!(text.contains("напрямую по списку адресов 2"), "{text}");
+        assert!(!text.contains("не дошло") && !text.contains("МИМО"), "{text}");
+        // Служба старее: счёта нет и выбора нет — окно список не предложит.
+        let old = r#"{"target":{"Package":"A_1"},"processes":1,"connects":3,"led":3,"v6":0,"local":0,"udp":0}"#;
+        let rule: RuleTraffic = serde_json::from_str(old).unwrap();
+        assert_eq!(rule.kept, 0);
+        let status: Status = serde_json::from_str(
+            r#"{"tunnel":"Down","rules":0,"attached_processes":0,"divert_active":true}"#,
+        )
+        .unwrap();
+        assert!(!status.keep_home);
+        // Новая — туда и обратно.
+        let status = Status { traffic: vec![RuleTraffic { kept: 4, ..rule }], keep_home: true, ..Status::default() };
+        let back: Status = serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
+        assert_eq!(back, status);
+        assert_eq!(back.traffic[0].describe(), "соединений наружу 3, уведено в туннель 3, напрямую по списку адресов 4; по IPv6 0, в свою сеть 0, портов UDP 0");
     }
 
     #[test]
